@@ -74,6 +74,17 @@ test("mergeConfigLayers ignores malformed permission arrays", () => {
   );
 
   assert.deepEqual(merged.filesystem?.denyWrite, DEFAULT_CONFIG.filesystem?.denyWrite);
+
+  // Non-object network/filesystem layers are ignored rather than spread.
+  const withBadSections = mergeConfigLayers(
+    DEFAULT_CONFIG,
+    {
+      network: [] as unknown as typeof DEFAULT_CONFIG.network,
+      filesystem: "bad" as unknown as typeof DEFAULT_CONFIG.filesystem,
+    },
+    {},
+  );
+  assert.deepEqual(withBadSections, mergeConfigLayers(DEFAULT_CONFIG, {}, {}));
 });
 
 test("mergeConfigLayers uses defaults only for arrays not configured by any layer", () => {

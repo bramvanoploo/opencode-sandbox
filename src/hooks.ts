@@ -18,12 +18,15 @@ export interface SandboxHooksRuntime {
   readonly pendingToolShellQueue: Array<{ id: string; cwd: string; command: string }>;
   isEnabled(): boolean;
   isInitialized(): boolean;
+  isReadOnly(): boolean;
   getConfig(): SandboxConfig;
   getSessionCwd(sessionID?: string): string;
   consumePendingToolShell(cwd: string, command: string): boolean;
   emitNotify(variant: NotifyVariant, message: string, title?: string): Promise<void>;
   enableSandbox(setProxyEnvironment: boolean): Promise<{ ok: boolean; message: string }>;
   disableSandbox(): Promise<{ ok: boolean; message: string }>;
+  setReadOnly(next?: boolean): Promise<{ readOnly: boolean; message: string }>;
+  resetSessionGrants(): Promise<{ cleared: number; message: string }>;
 }
 
 const READ_TOOLS = new Set(["read", "glob", "grep", "list"]);
@@ -138,12 +141,23 @@ export function registerCommands(ctx: PluginContext, rt: SandboxHooksRuntime) {
           rt.permissions.allowances,
           rt.isEnabled(),
         );
+        const audit = rt.permissions.getAuditLog();
+        const auditLines =
+          audit.length > 0
+            ? [
+                "",
+                "Recent accesses:",
+                ...audit.slice(-10).map(
+                  (e) => `  [${e.action}] ${e.kind} ${e.target}${e.detail ? ` (${e.detail})` : ""}`,
+                ),
+              ]
+            : [];
         await rt.emitNotify(
           "info",
           formatSandboxStatus(config, rt.isEnabled()),
           "Sandbox",
         );
-        await sendSynthetic(sessionID, details);
+        await sendSynthetic(sessionID, `${details}${auditLines.join("\n")}`);
       },
     });
 
@@ -162,6 +176,26 @@ export function registerCommands(ctx: PluginContext, rt: SandboxHooksRuntime) {
       description: "Disable the sandbox for this session",
       execute: async ({ sessionID }) => {
         const res = await rt.disableSandbox();
+        await rt.emitNotify("info", res.message, "Sandbox");
+        await sendSynthetic(sessionID, res.message);
+      },
+    });
+
+    editor.add({
+      name: "sandbox-readonly",
+      description: "Toggle temporary read-only mode (blocks all writes for this session)",
+      execute: async ({ sessionID }) => {
+        const res = await rt.setReadOnly();
+        await rt.emitNotify("info", res.message, "Sandbox");
+        await sendSynthetic(sessionID, res.message);
+      },
+    });
+
+    editor.add({
+      name: "sandbox-reset",
+      description: "Clear all temporary session-only sandbox allowances",
+      execute: async ({ sessionID }) => {
+        const res = await rt.resetSessionGrants();
         await rt.emitNotify("info", res.message, "Sandbox");
         await sendSynthetic(sessionID, res.message);
       },
@@ -214,7 +248,6 @@ export async function registerExecutionHooks(ctx: PluginContext, rt: SandboxHook
   const toolBeforeReg = await ctx.tool.hook("execute.before", async (event) => {
     if (!rt.isEnabled()) return;
     const config = rt.getConfig();
-    if (!config.enabled) return;
 
     const sessionCwd = rt.getSessionCwd(event.sessionID);
     const meta: ToolCallMeta = {
@@ -341,7 +374,6 @@ export async function registerExecutionHooks(ctx: PluginContext, rt: SandboxHook
     const wasToolShell = rt.consumePendingToolShell(event.cwd, event.command);
     if (!rt.isEnabled() || !rt.isInitialized()) return;
     const config = rt.getConfig();
-    if (!config.enabled) return;
 
     if (config.sandboxUserShell === false && !wasToolShell) {
       return;

@@ -1,6 +1,6 @@
 {
   "name": "@bramvanoploo/opencode-sandbox",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "OS-level sandboxing plugin for OpenCode with native permission prompts",
   "homepage": "https://github.com/bramvanoploo/opencode-sandbox#readme",
   "repository": {
@@ -36,6 +36,10 @@
     "./rpc": {
       "types": "./dist/rpc.d.ts",
       "import": "./dist/rpc.js"
+    },
+    "./gui-experimental": {
+      "require": "./dist/gui-experimental.cjs",
+      "default": "./dist/gui-experimental.cjs"
     }
   },
   "files": [
@@ -49,10 +53,10 @@
     "access": "public"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && vite build",
     "check": "tsc --noEmit",
-    "test": "tsc -p tsconfig.test.json && node --test .test-build/test/*.test.js",
-    "test:coverage": "tsc -p tsconfig.test.json && node --test --experimental-test-coverage --test-coverage-include='.test-build/src/**' .test-build/test/*.test.js",
+    "test": "vite build && tsc -p tsconfig.test.json && node --test .test-build/test/*.test.js",
+    "test:coverage": "vite build && tsc -p tsconfig.test.json && node --test --experimental-test-coverage --test-coverage-include='.test-build/src/**' .test-build/test/*.test.js",
     "all": "npm run check && npm run build && npm test",
     "prepublishOnly": "npm run all"
   },
@@ -62,6 +66,9 @@
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
-    "typescript": "^5.9.3"
+    "solid-js": "^1.9.20",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.1",
+    "vite-plugin-solid": "^2.11.17"
   }
 }

@@ -1120,3 +1120,124 @@ test("concurrent enableSandbox and disableSandbox during slow initialize aborts 
   assert.equal((res2 as { enabled: boolean }).enabled, false);
   assert.ok(resetCalls >= 1);
 });
+
+test("read-only mode, session reset, audit log, and settings RPC work end to end", async (t) => {
+  const { root, projectDir } = setupTempEnv(t);
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({ filesystem: { allowWrite: ["."] } }),
+  );
+  const outsideFile = join(root, "outside-once.txt");
+  writeFileSync(outsideFile, "hi");
+
+  const h = createHarness(projectDir, { permissionHandler: () => "once" });
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  // Trigger a denied write (.env) and a session-scoped /sandbox-allow to populate audit log and session grants.
+  await assert.rejects(() => h.runToolBefore("write", { path: ".env", content: "x" }), /denyWrite/);
+  await h.runToolBefore("read", { path: outsideFile });
+  await h.registeredCommands.get("sandbox-allow")!.execute({
+    sessionID: "ses_1",
+    prompt: { text: "domain once-session.test session" },
+    delivery: "steer",
+  });
+
+  const statusBefore = (await h.rpcHandlers.get("status")!()) as any;
+  assert.equal(statusBefore.readOnly, false);
+  assert.equal(statusBefore.sessionGrantCount, 1);
+  assert.equal(statusBefore.auditLog.length, 2);
+
+  // /sandbox-readonly blocks writes inside project without prompting.
+  await h.registeredCommands.get("sandbox-readonly")!.execute({
+    sessionID: "ses_1",
+    prompt: { text: "" },
+    delivery: "steer",
+  });
+  await assert.rejects(
+    () => h.runToolBefore("write", { path: "src/app.ts", content: "x" }),
+    /read-only mode/,
+  );
+
+  // /sandbox-reset clears session allowances.
+  await h.registeredCommands.get("sandbox-reset")!.execute({
+    sessionID: "ses_1",
+    prompt: { text: "" },
+    delivery: "steer",
+  });
+  const statusAfterReset = (await h.rpcHandlers.get("status")!()) as any;
+  assert.equal(statusAfterReset.sessionGrantCount, 0);
+
+  // updateSettings persists persistAlwaysTo and sandboxUserShell.
+  const saveRes = (await h.rpcHandlers.get("updateSettings")!({
+    scope: "project",
+    persistAlwaysTo: "global",
+    sandboxUserShell: false,
+  })) as { ok: boolean };
+  assert.equal(saveRes.ok, true);
+  const saved = JSON.parse(readFileSync(join(projectDir, ".opencode", "sandbox.json"), "utf8"));
+  assert.equal(saved.persistAlwaysTo, "global");
+  assert.equal(saved.sandboxUserShell, false);
+
+  // setReadOnly while disabled refuses to enable read-only mode.
+  await h.registeredCommands.get("sandbox-disable")!.execute({
+    sessionID: "ses_1",
+    prompt: { text: "" },
+    delivery: "steer",
+  });
+  const roWhileDisabled = (await h.rpcHandlers.get("setReadOnly")!({ readOnly: true })) as {
+    readOnly: boolean;
+  };
+  assert.equal(roWhileDisabled.readOnly, false);
+});
+
+test("enabling after enabled:false startup enforces hooks, read-only blocks write request_access, and updateSettings surfaces enable errors", async (t) => {
+  const { projectDir } = setupTempEnv(t);
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({ enabled: false, enableAccessRequestTool: true }),
+  );
+
+  const h = createHarness(projectDir);
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  // Enable dynamically despite enabled: false in sandbox.json.
+  await h.registeredCommands.get("sandbox-enable")!.execute({
+    sessionID: "ses_1",
+    prompt: { text: "" },
+    delivery: "steer",
+  });
+  await assert.rejects(() => h.runToolBefore("write", { path: ".env", content: "x" }), /denyWrite/);
+  const shellEv = await h.runShellBefore("echo hi");
+  assert.equal(shellEv.command, "SANDBOX(echo hi)");
+
+  // Read-only blocks sandbox_request_access for write without prompting.
+  await h.registeredCommands.get("sandbox-readonly")!.execute({
+    sessionID: "ses_1",
+    prompt: { text: "" },
+    delivery: "steer",
+  });
+  const tool = h.registeredTools.get("sandbox_request_access")!;
+  await assert.rejects(
+    () =>
+      tool.execute(
+        { kind: "write", target: "/tmp/out.txt", reason: "write" },
+        { sessionID: "ses_1", messageID: "m1" },
+      ),
+    /read-only mode/,
+  );
+
+  // updateSettings({ enabled: true }) on unsupported platform returns ok: false.
+  const { projectDir: winDir } = setupTempEnv(t);
+  writeFileSync(join(winDir, ".opencode", "sandbox.json"), JSON.stringify({ enabled: false }));
+  const hWin = createHarness(winDir, { platform: "win32" });
+  const cleanupWin = await hWin.start();
+  t.after(cleanupWin);
+  const winRes = (await hWin.rpcHandlers.get("updateSettings")!({ enabled: true })) as {
+    ok: boolean;
+    message: string;
+  };
+  assert.equal(winRes.ok, false);
+  assert.ok(winRes.message.includes("not supported"));
+});

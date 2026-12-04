@@ -1,10 +1,6 @@
 import { define as defineTuiPlugin } from "@opencode/plugin/tui/plugin";
 import type { ToastVariant } from "@opencode/plugin/tui/context";
-import { SandboxRpc } from "./rpc.js";
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
+import { extractNotifyPayload, formatRpcError, isRecord, SandboxRpc } from "./rpc.js";
 
 function asToastVariant(value: unknown): ToastVariant {
   if (value === "info" || value === "success" || value === "warning" || value === "error") {
@@ -30,20 +26,12 @@ export default defineTuiPlugin({
           palette: true,
           run: async () => {
             try {
-              const raw = await rpc.toggle({});
-              const res = isRecord(raw) ? raw : {};
-              const enabled = res.enabled === true;
-              const message = typeof res.message === "string" ? res.message : "Sandbox toggled";
-              context.ui.toast.show({
-                variant: enabled ? "info" : "warning",
-                title: "Sandbox",
-                message,
-              });
+              await rpc.toggle({});
             } catch (error) {
               context.ui.toast.show({
                 variant: "error",
                 title: "Sandbox",
-                message: `Failed to toggle sandbox: ${error instanceof Error ? error.message : String(error)}`,
+                message: `Failed to toggle sandbox: ${formatRpcError(error)}`,
               });
             }
           },
@@ -68,7 +56,7 @@ export default defineTuiPlugin({
               context.ui.toast.show({
                 variant: "error",
                 title: "Sandbox",
-                message: `Failed to read sandbox status: ${error instanceof Error ? error.message : String(error)}`,
+                message: `Failed to read sandbox status: ${formatRpcError(error)}`,
               });
             }
           },
@@ -78,16 +66,12 @@ export default defineTuiPlugin({
     }));
 
     const unsubscribe = rpc.events.on("notify", (event) => {
-      if (context.location?.directory && event.location.directory !== context.location.directory) {
-        return;
-      }
-      const data = isRecord(event.data) ? event.data : {};
-      const message = typeof data.message === "string" ? data.message : "";
-      if (!message) return;
+      const payload = extractNotifyPayload(event, context.location?.directory);
+      if (!payload) return;
       context.ui.toast.show({
-        variant: asToastVariant(data.variant),
-        title: typeof data.title === "string" ? data.title : "Sandbox",
-        message,
+        variant: asToastVariant(payload.variant),
+        title: payload.title,
+        message: payload.message,
       });
     });
 

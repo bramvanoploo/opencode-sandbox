@@ -105,6 +105,16 @@ export function sandboxDenyError(
   });
 }
 
+export interface AuditEntry {
+  timestamp: number;
+  kind: PermissionKind;
+  target: string;
+  action: "denied" | "once" | "always" | "rejected";
+  detail?: string;
+}
+
+const MAX_AUDIT_ENTRIES = 25;
+
 export interface PermissionCoordinatorOptions {
   ctx: PluginContext;
   defaultCwd: string;
@@ -113,6 +123,7 @@ export interface PermissionCoordinatorOptions {
   getSessionCwd: (sessionID?: string) => string;
   isEnabled: () => boolean;
   isInitialized: () => boolean;
+  isReadOnly: () => boolean;
   refreshSandbox: (config?: SandboxConfig) => Promise<void>;
 }
 
@@ -124,10 +135,12 @@ export class PermissionCoordinator {
   private readonly getSessionCwdFn: (sessionID?: string) => string;
   private readonly isEnabledFn: () => boolean;
   private readonly isInitializedFn: () => boolean;
+  private readonly isReadOnlyFn: () => boolean;
   private readonly refreshSandboxFn: (config?: SandboxConfig) => Promise<void>;
 
   readonly onceDomainRefCounts = new Map<string, number>();
   private readonly callOnceDomains = new Map<string, string[]>();
+  private readonly auditEntries: AuditEntry[] = [];
 
   private readonly askedTokens = new Set<string>();
   private readonly permissionIdToToken = new Map<string, string>();
@@ -139,6 +152,7 @@ export class PermissionCoordinator {
   private readonly cancelWaiters = new Map<string, (err: Error) => void>();
 
   private promptTail: Promise<void> = Promise.resolve();
+  private persistTail: Promise<void> = Promise.resolve();
   private promptEpoch = 0;
 
   constructor(options: PermissionCoordinatorOptions) {
@@ -149,7 +163,39 @@ export class PermissionCoordinator {
     this.getSessionCwdFn = options.getSessionCwd;
     this.isEnabledFn = options.isEnabled;
     this.isInitializedFn = options.isInitialized;
+    this.isReadOnlyFn = options.isReadOnly;
     this.refreshSandboxFn = options.refreshSandbox;
+  }
+
+  private recordAudit(
+    kind: PermissionKind,
+    target: string,
+    action: AuditEntry["action"],
+    detail?: string,
+  ): void {
+    this.auditEntries.push({
+      timestamp: Date.now(),
+      kind,
+      target,
+      action,
+      ...(detail ? { detail } : {}),
+    });
+    if (this.auditEntries.length > MAX_AUDIT_ENTRIES) {
+      this.auditEntries.shift();
+    }
+  }
+
+  getAuditLog(): AuditEntry[] {
+    return [...this.auditEntries];
+  }
+
+  getSessionGrantCount(): number {
+    return (
+      this.allowances.domains.length +
+      this.allowances.readPaths.length +
+      this.allowances.writePaths.length +
+      this.onceDomainRefCounts.size
+    );
   }
 
   effectiveAllowances(config: SandboxConfig): EffectiveAllowances {
@@ -226,7 +272,11 @@ export class PermissionCoordinator {
     let errorMessage: string | undefined;
     if (scope !== "session") {
       try {
-        descriptor.persist(targetFile, value);
+        const write = this.persistTail.then(() => {
+          descriptor.persist(targetFile, value);
+        });
+        this.persistTail = write.catch(() => {});
+        await write;
         persisted = true;
       } catch (error) {
         errorMessage = error instanceof Error ? error.message : String(error);
@@ -352,7 +402,14 @@ export class PermissionCoordinator {
         });
         assertPromise.catch(() => {});
 
-        await Promise.race([assertPromise, cancelledPromise]);
+        try {
+          await Promise.race([assertPromise, cancelledPromise]);
+        } catch (error) {
+          if (this.isEnabledFn() && this.promptEpoch === startEpoch) {
+            this.recordAudit(kind, target, "rejected");
+          }
+          throw error;
+        }
 
         if (!this.isEnabledFn() || this.promptEpoch !== startEpoch) {
           throw new ToolError({ message: "Sandbox disabled; permission request cancelled." });
@@ -366,6 +423,7 @@ export class PermissionCoordinator {
         if (reply === "always") {
           const scope = latestConfig.persistAlwaysTo ?? "project";
           await this.grantAllowance(kind, target, scope, latestConfig);
+          this.recordAudit(kind, target, "always", scope);
           result = "always";
           return;
         }
@@ -375,6 +433,7 @@ export class PermissionCoordinator {
         } else if (kind === "domain" && meta.callID) {
           await this.retainOnceDomain(meta.callID, target, latestConfig);
         }
+        this.recordAudit(kind, target, "once");
         result = "once";
       } finally {
         this.askedTokens.delete(token);
@@ -399,6 +458,7 @@ export class PermissionCoordinator {
   ): Promise<void> {
     const policy = this.readPolicy(targetPath, config);
     if (policy === "deny") {
+      this.recordAudit("read", targetPath, "denied", "denyRead");
       throw sandboxDenyError("read", targetPath, "denyRead", this.defaultCwd);
     }
     if (policy === "prompt") {
@@ -413,7 +473,14 @@ export class PermissionCoordinator {
     meta: ToolCallMeta,
   ): Promise<void> {
     if (checkRead && this.readPolicy(targetPath, config) === "deny") {
+      this.recordAudit("read", targetPath, "denied", "denyRead");
       throw sandboxDenyError("read", targetPath, "denyRead", this.defaultCwd);
+    }
+    if (this.isReadOnlyFn()) {
+      this.recordAudit("write", targetPath, "denied", "read-only mode");
+      throw new ToolError({
+        message: `Sandbox is in read-only mode (blocked write to "${targetPath}"). Use /sandbox-readonly to disable.`,
+      });
     }
 
     const writeDecision = decideWritePolicy(
@@ -423,6 +490,7 @@ export class PermissionCoordinator {
       this.defaultCwd,
     );
     if (writeDecision === "deny") {
+      this.recordAudit("write", targetPath, "denied", "denyWrite");
       throw sandboxDenyError("write", targetPath, "denyWrite", this.defaultCwd);
     }
     if (writeDecision === "prompt") {
@@ -435,6 +503,7 @@ export class PermissionCoordinator {
     const deniedDomains = config.network?.deniedDomains ?? [];
     for (const domain of domains) {
       if (domainIsAllowed(domain, deniedDomains)) {
+        this.recordAudit("domain", domain, "denied", "deniedDomains");
         throw sandboxDenyError("network", domain, "deniedDomains", this.defaultCwd);
       }
     }
@@ -503,6 +572,13 @@ export class PermissionCoordinator {
         : canonicalizePath(input.target, sessionCwd);
     const config = this.getConfigFn();
     const effective = this.effectiveAllowances(config);
+
+    if (input.kind === "write" && this.isReadOnlyFn()) {
+      this.recordAudit("write", target, "denied", "read-only mode");
+      throw new ToolError({
+        message: `Sandbox is in read-only mode (blocked write access request for "${target}"). Use /sandbox-readonly to disable.`,
+      });
+    }
 
     if (KIND_DESCRIPTORS[input.kind].isExplicitlyDenied(target, config, this.defaultCwd, effective)) {
       throw new ToolError({

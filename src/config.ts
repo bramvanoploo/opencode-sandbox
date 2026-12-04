@@ -97,14 +97,18 @@ export const DEFAULT_CONFIG: SandboxConfig = {
   },
 };
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 function mergeObjects(base: SandboxConfig, overrides: SandboxConfigFile): SandboxConfig {
   return {
     ...base,
     ...overrides,
-    network: overrides.network
+    network: isPlainObject(overrides.network)
       ? ({ ...base.network, ...overrides.network } as NetworkConfig)
       : base.network,
-    filesystem: overrides.filesystem
+    filesystem: isPlainObject(overrides.filesystem)
       ? ({ ...base.filesystem, ...overrides.filesystem } as FilesystemConfig)
       : base.filesystem,
   };
@@ -323,10 +327,7 @@ function appendConfigRule(
 ): void {
   const config = readConfigForWrite(configPath);
   const rawSection = config[section];
-  const sectionObj =
-    rawSection && typeof rawSection === "object" && !Array.isArray(rawSection)
-      ? (rawSection as Record<string, unknown>)
-      : {};
+  const sectionObj: Record<string, unknown> = isPlainObject(rawSection) ? rawSection : {};
   const existing = stringArray(sectionObj[key]) ?? [];
   if (existing.includes(value)) return;
 
@@ -347,4 +348,16 @@ export function addReadPathToConfig(configPath: string, pathToAdd: string): void
 
 export function addWritePathToConfig(configPath: string, pathToAdd: string): void {
   appendConfigRule(configPath, "filesystem", "allowWrite", pathToAdd);
+}
+
+export function updateConfigSettings(
+  configPath: string,
+  patch: Partial<Pick<SandboxConfigFile, "enabled" | "sandboxUserShell" | "persistAlwaysTo">>,
+): void {
+  const config = readConfigForWrite(configPath);
+  const next: SandboxConfigFile = { ...config };
+  if (patch.enabled !== undefined) next.enabled = patch.enabled;
+  if (patch.sandboxUserShell !== undefined) next.sandboxUserShell = patch.sandboxUserShell;
+  if (patch.persistAlwaysTo !== undefined) next.persistAlwaysTo = patch.persistAlwaysTo;
+  writeConfigFile(configPath, next);
 }

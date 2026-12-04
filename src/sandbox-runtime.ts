@@ -23,6 +23,7 @@ export interface RuntimeBuildOptions {
   platform?: NodeJS.Platform;
   baseCwd?: string;
   extraDomains?: Iterable<string>;
+  readOnly?: boolean;
 }
 
 function unique(values: string[]): string[] {
@@ -104,6 +105,7 @@ export function buildRuntimeConfig({
   platform = process.platform,
   baseCwd = process.cwd(),
   extraDomains,
+  readOnly = false,
 }: RuntimeBuildOptions): SandboxRuntimeConfig {
   const effective = resolveAllowances(config, allowances, extraDomains);
 
@@ -123,13 +125,15 @@ export function buildRuntimeConfig({
       allowUnixSockets: resolveUnixSockets(config),
     } as SandboxRuntimeConfig["network"],
     filesystem: {
-      disabled: config.filesystem?.disabled,
+      disabled: readOnly ? false : config.filesystem?.disabled,
       denyRead: canonicalizeFilesystemPatterns(config.filesystem?.denyRead ?? [], baseCwd),
       allowRead: canonicalizeFilesystemPatterns(
         [...effective.readPaths, ...sandboxRuntimeReadPaths(platform)],
         baseCwd,
       ),
-      allowWrite: canonicalizeFilesystemPatterns(effective.writePaths, baseCwd),
+      allowWrite: readOnly
+        ? []
+        : canonicalizeFilesystemPatterns(effective.writePaths, baseCwd),
       denyWrite: canonicalizeFilesystemPatterns(config.filesystem?.denyWrite ?? [], baseCwd),
       denyMandatoryCwdFiles: config.filesystem?.denyMandatoryCwdFiles,
     } as SandboxRuntimeConfig["filesystem"],

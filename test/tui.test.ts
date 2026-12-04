@@ -85,11 +85,7 @@ test("tui plugin registers Alt+S toggle and status palette command", async () =>
   assert.equal(toggleCmd.bind, "alt+s");
 
   await toggleCmd.run();
-  assert.deepEqual(h.toasts.at(-1), {
-    variant: "warning",
-    title: "Sandbox",
-    message: "Sandbox disabled",
-  });
+  assert.equal(h.toasts.length, 0);
 
   await statusCmd.run();
   assert.deepEqual(h.alerts.at(-1), {

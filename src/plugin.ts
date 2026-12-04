@@ -1,9 +1,10 @@
+import { existsSync } from "node:fs";
 import { createSandboxManager, type ISandboxManager } from "@carderne/sandbox-runtime";
 import { Plugin } from "@opencode/plugin";
 import type { Context as PluginContext } from "@opencode/plugin/promise/plugin";
 import type { RpcRegistration } from "@opencode/plugin/promise/rpc";
 
-import { getConfigPaths, loadConfig, type SandboxConfig } from "./config.js";
+import { getConfigPaths, loadConfig, updateConfigSettings, type PersistScope, type SandboxConfig } from "./config.js";
 import {
   formatSandboxConfiguration,
   formatSandboxStatus,
@@ -19,7 +20,7 @@ import {
 } from "./hooks.js";
 import { PermissionCoordinator } from "./permissions.js";
 import { canonicalizePath } from "./policy.js";
-import { SandboxRpc } from "./rpc.js";
+import { isRecord, SandboxRpc } from "./rpc.js";
 import {
   clearSessionAllowances,
   initializeSandbox,
@@ -64,6 +65,7 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
 
       let sandboxEnabled = false;
       let sandboxInitialized = false;
+      let readOnlyMode = false;
       let lifecycleEpoch = 0;
       let enableInFlight: Promise<{ ok: boolean; message: string }> | undefined;
       const allowances: SessionAllowances = { domains: [], readPaths: [], writePaths: [] };
@@ -75,6 +77,24 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
       const getSessionCwd = (sessionID?: string): string =>
         (sessionID ? sessionCwds.get(sessionID) : undefined) ?? defaultCwd;
 
+      const refreshSandbox = (config = getConfig()): void => {
+        if (!sandboxInitialized) return;
+        try {
+          updateSandboxConfig(sandboxManager, {
+            config,
+            allowances,
+            platform,
+            baseCwd: defaultCwd,
+            extraDomains: permissions.onceDomainRefCounts.keys(),
+            readOnly: readOnlyMode,
+          });
+        } catch (error) {
+          console.error(
+            `[opencode-sandbox] Warning: Failed to update sandbox configuration: ${error}`,
+          );
+        }
+      };
+
       const permissions = new PermissionCoordinator({
         ctx,
         defaultCwd,
@@ -83,21 +103,9 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
         getSessionCwd,
         isEnabled: () => sandboxEnabled,
         isInitialized: () => sandboxInitialized,
+        isReadOnly: () => readOnlyMode,
         async refreshSandbox(config = getConfig()) {
-          if (!sandboxInitialized) return;
-          try {
-            updateSandboxConfig(sandboxManager, {
-              config,
-              allowances,
-              platform,
-              baseCwd: defaultCwd,
-              extraDomains: permissions.onceDomainRefCounts.keys(),
-            });
-          } catch (error) {
-            console.error(
-              `[opencode-sandbox] Warning: Failed to update sandbox configuration: ${error}`,
-            );
-          }
+          refreshSandbox(config);
         },
       });
 
@@ -109,6 +117,7 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
         pendingToolShellQueue,
         isEnabled: () => sandboxEnabled,
         isInitialized: () => sandboxInitialized,
+        isReadOnly: () => readOnlyMode,
         getConfig,
         getSessionCwd,
         consumePendingToolShell(cwd, command) {
@@ -157,6 +166,7 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
                 platform,
                 baseCwd: defaultCwd,
                 extraDomains: permissions.onceDomainRefCounts.keys(),
+                readOnly: readOnlyMode,
               });
               if (epoch !== lifecycleEpoch) {
                 await resetSandboxManager(sandboxManager, true);
@@ -207,7 +217,38 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
           sandboxInitialized = false;
           permissions.clearOnceDomains();
           clearSessionAllowances(allowances);
+          readOnlyMode = false;
           return { ok: true, message: "Sandbox disabled" };
+        },
+        async setReadOnly(next?: boolean) {
+          if (!sandboxEnabled) {
+            readOnlyMode = false;
+            return {
+              readOnly: false,
+              message: "Enable the sandbox before turning on read-only mode",
+            };
+          }
+          readOnlyMode = typeof next === "boolean" ? next : !readOnlyMode;
+          refreshSandbox(getConfig());
+          return {
+            readOnly: readOnlyMode,
+            message: readOnlyMode
+              ? "Sandbox read-only mode enabled (all writes blocked)"
+              : "Sandbox read-only mode disabled",
+          };
+        },
+        async resetSessionGrants() {
+          const cleared = permissions.getSessionGrantCount();
+          permissions.clearOnceDomains();
+          clearSessionAllowances(allowances);
+          refreshSandbox(getConfig());
+          return {
+            cleared,
+            message:
+              cleared > 0
+                ? `Cleared ${cleared} session sandbox allowance${cleared === 1 ? "" : "s"}`
+                : "No session sandbox allowances to clear",
+          };
         },
       };
 
@@ -240,24 +281,99 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
       rpcRegistration = await ctx.rpc.register(SandboxRpc, {
         status: async () => {
           const config = getConfig();
+          const paths = getConfigPaths(defaultCwd);
           return {
             enabled: sandboxEnabled,
             initialized: sandboxInitialized,
+            readOnly: readOnlyMode,
+            sessionGrantCount: permissions.getSessionGrantCount(),
+            projectPath: paths.projectPath,
+            globalPath: paths.globalPath,
+            projectConfigExists: existsSync(paths.projectPath),
+            globalConfigExists: existsSync(paths.globalPath),
             summary: formatSandboxStatus(config, sandboxEnabled),
             details: formatSandboxConfiguration(
               config,
-              getConfigPaths(defaultCwd),
+              paths,
               allowances,
               sandboxEnabled,
             ),
+            auditLog: permissions.getAuditLog(),
+            settings: {
+              enabled: config.enabled ?? true,
+              sandboxUserShell: config.sandboxUserShell ?? true,
+              persistAlwaysTo: config.persistAlwaysTo ?? "project",
+              allowedDomains: config.network?.allowedDomains ?? [],
+              allowRead: config.filesystem?.allowRead ?? [],
+              allowWrite: config.filesystem?.allowWrite ?? [],
+              denyWrite: config.filesystem?.denyWrite ?? [],
+            },
           };
         },
         toggle: async () => {
           const res = sandboxEnabled
             ? await runtime.disableSandbox()
             : await runtime.enableSandbox(false);
-          await runtime.emitNotify("info", res.message, "Sandbox");
+          if (res.ok) {
+            await runtime.emitNotify(
+              sandboxEnabled ? "info" : "warning",
+              res.message,
+              "Sandbox",
+            );
+          }
           return { enabled: sandboxEnabled, message: res.message };
+        },
+        setReadOnly: async (input) => {
+          const data = isRecord(input) ? input : {};
+          const res = await runtime.setReadOnly(
+            typeof data.readOnly === "boolean" ? data.readOnly : undefined,
+          );
+          await runtime.emitNotify(sandboxEnabled ? "info" : "warning", res.message, "Sandbox");
+          return res;
+        },
+        resetSession: async () => {
+          const res = await runtime.resetSessionGrants();
+          await runtime.emitNotify("info", res.message, "Sandbox");
+          return res;
+        },
+        updateSettings: async (input) => {
+          const data = isRecord(input) ? input : {};
+          const scope = data.scope === "global" ? "global" : "project";
+          const enabled = typeof data.enabled === "boolean" ? data.enabled : undefined;
+          const sandboxUserShell =
+            typeof data.sandboxUserShell === "boolean" ? data.sandboxUserShell : undefined;
+          const persistAlwaysTo: PersistScope | undefined =
+            data.persistAlwaysTo === "project" ||
+            data.persistAlwaysTo === "global" ||
+            data.persistAlwaysTo === "session"
+              ? data.persistAlwaysTo
+              : undefined;
+          const paths = getConfigPaths(defaultCwd);
+          const targetPath = scope === "global" ? paths.globalPath : paths.projectPath;
+          try {
+            updateConfigSettings(targetPath, {
+              ...(enabled !== undefined ? { enabled } : {}),
+              ...(sandboxUserShell !== undefined ? { sandboxUserShell } : {}),
+              ...(persistAlwaysTo !== undefined ? { persistAlwaysTo } : {}),
+            });
+            if (enabled !== undefined) {
+              if (enabled && !sandboxEnabled) {
+                const res = await runtime.enableSandbox(false);
+                if (!res.ok) return { ok: false, message: res.message };
+              } else if (!enabled && sandboxEnabled) {
+                await runtime.disableSandbox();
+              }
+            } else {
+              refreshSandbox(getConfig());
+            }
+            const msg = `Saved sandbox settings to ${scope} config`;
+            await runtime.emitNotify("info", msg, "Sandbox");
+            return { ok: true, message: msg };
+          } catch (error) {
+            const msg = `Failed to save settings: ${error instanceof Error ? error.message : String(error)}`;
+            await runtime.emitNotify("error", msg, "Sandbox");
+            return { ok: false, message: msg };
+          }
         },
       });
 

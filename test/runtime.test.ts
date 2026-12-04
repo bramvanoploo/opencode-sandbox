@@ -282,3 +282,23 @@ test("package entrypoint exports default plugin and createSandboxPlugin", async 
   assert.ok(entry.default);
   assert.equal(typeof entry.createSandboxPlugin, "function");
 });
+
+test("buildRuntimeConfig readOnly overrides filesystem.disabled and clears allowWrite", () => {
+  const cfg = buildRuntimeConfig({
+    config: {
+      ...DEFAULT_CONFIG,
+      filesystem: {
+        disabled: true,
+        allowRead: ["."],
+        allowWrite: [".", "/tmp"],
+        denyRead: [],
+        denyWrite: [],
+      },
+    },
+    platform: "linux",
+    baseCwd: "/tmp",
+    readOnly: true,
+  });
+  assert.equal(cfg.filesystem.disabled, false);
+  assert.deepEqual(cfg.filesystem.allowWrite, []);
+});
