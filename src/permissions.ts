@@ -1,0 +1,547 @@
+import { randomUUID } from "node:crypto";
+import type { Context as PluginContext } from "@opencode/plugin/promise/plugin";
+import { Error as ToolError } from "@opencode/plugin/promise/tool";
+
+import {
+  addDomainToConfig,
+  addReadPathToConfig,
+  addWritePathToConfig,
+  getConfigPaths,
+  type PersistScope,
+  type SandboxConfig,
+} from "./config.js";
+import {
+  canonicalizePath,
+  decideReadPolicy,
+  decideWritePolicy,
+  domainIsAllowed,
+  extractDomainsFromCommand,
+  matchesPattern,
+} from "./policy.js";
+import {
+  type EffectiveAllowances,
+  resolveAllowances,
+  type SessionAllowances,
+} from "./sandbox-runtime.js";
+
+export type PermissionKind = "domain" | "read" | "write";
+export type PermissionReplyValue = "once" | "always" | "reject";
+
+export interface ToolCallMeta {
+  sessionID: string;
+  agent?: string;
+  messageID?: string;
+  callID?: string;
+}
+
+export interface GrantResult {
+  persisted: boolean;
+  error?: string;
+  configKey: string;
+}
+
+interface KindDescriptor {
+  readonly action: "sandbox_domain" | "sandbox_read" | "sandbox_write";
+  readonly configKey: string;
+  selectList: (allowances: SessionAllowances) => string[];
+  persist: (configPath: string, value: string) => void;
+  isAllowed: (target: string, effective: EffectiveAllowances, defaultCwd: string) => boolean;
+  isExplicitlyDenied: (
+    target: string,
+    config: SandboxConfig,
+    defaultCwd: string,
+    effective: EffectiveAllowances,
+  ) => boolean;
+}
+
+const KIND_DESCRIPTORS: Record<PermissionKind, KindDescriptor> = {
+  domain: {
+    action: "sandbox_domain",
+    configKey: "allowedDomains",
+    selectList: (a) => a.domains,
+    persist: addDomainToConfig,
+    isAllowed: (target, effective) => domainIsAllowed(target, effective.domains),
+    isExplicitlyDenied: (target, config) =>
+      !config.network?.disabled && domainIsAllowed(target, config.network?.deniedDomains ?? []),
+  },
+  read: {
+    action: "sandbox_read",
+    configKey: "allowRead",
+    selectList: (a) => a.readPaths,
+    persist: addReadPathToConfig,
+    isAllowed: (target, effective, defaultCwd) =>
+      matchesPattern(target, effective.readPaths, defaultCwd),
+    isExplicitlyDenied: (target, config, defaultCwd, effective) =>
+      decideReadPolicy(target, effective.readPaths, config.filesystem?.denyRead ?? [], defaultCwd) ===
+      "deny",
+  },
+  write: {
+    action: "sandbox_write",
+    configKey: "allowWrite",
+    selectList: (a) => a.writePaths,
+    persist: addWritePathToConfig,
+    isAllowed: (target, effective, defaultCwd) =>
+      matchesPattern(target, effective.writePaths, defaultCwd),
+    isExplicitlyDenied: (target, config, defaultCwd) =>
+      matchesPattern(target, config.filesystem?.denyWrite ?? [], defaultCwd),
+  },
+};
+
+function delay(ms: number): Promise<undefined> {
+  return new Promise((resolve) => setTimeout(() => resolve(undefined), ms));
+}
+
+export function sandboxDenyError(
+  noun: string,
+  target: string,
+  ruleKey: "denyRead" | "denyWrite" | "deniedDomains",
+  defaultCwd: string,
+): ToolError {
+  const { projectPath, globalPath } = getConfigPaths(defaultCwd);
+  return new ToolError({
+    message:
+      `Sandbox: ${noun} access denied for "${target}" (in ${ruleKey}). ` +
+      `To change this, edit ${ruleKey} in:\n  ${projectPath}\n  ${globalPath}`,
+  });
+}
+
+export interface PermissionCoordinatorOptions {
+  ctx: PluginContext;
+  defaultCwd: string;
+  allowances: SessionAllowances;
+  getConfig: () => SandboxConfig;
+  getSessionCwd: (sessionID?: string) => string;
+  isEnabled: () => boolean;
+  isInitialized: () => boolean;
+  refreshSandbox: (config?: SandboxConfig) => Promise<void>;
+}
+
+export class PermissionCoordinator {
+  private readonly ctx: PluginContext;
+  readonly defaultCwd: string;
+  readonly allowances: SessionAllowances;
+  private readonly getConfigFn: () => SandboxConfig;
+  private readonly getSessionCwdFn: (sessionID?: string) => string;
+  private readonly isEnabledFn: () => boolean;
+  private readonly isInitializedFn: () => boolean;
+  private readonly refreshSandboxFn: (config?: SandboxConfig) => Promise<void>;
+
+  readonly onceDomainRefCounts = new Map<string, number>();
+  private readonly callOnceDomains = new Map<string, string[]>();
+
+  private readonly askedTokens = new Set<string>();
+  private readonly permissionIdToToken = new Map<string, string>();
+  private readonly replyByToken = new Map<string, PermissionReplyValue>();
+  private readonly replyWaiters = new Map<
+    string,
+    { resolve: (reply: PermissionReplyValue) => void }
+  >();
+  private readonly cancelWaiters = new Map<string, (err: Error) => void>();
+
+  private promptTail: Promise<void> = Promise.resolve();
+  private promptEpoch = 0;
+
+  constructor(options: PermissionCoordinatorOptions) {
+    this.ctx = options.ctx;
+    this.defaultCwd = options.defaultCwd;
+    this.allowances = options.allowances;
+    this.getConfigFn = options.getConfig;
+    this.getSessionCwdFn = options.getSessionCwd;
+    this.isEnabledFn = options.isEnabled;
+    this.isInitializedFn = options.isInitialized;
+    this.refreshSandboxFn = options.refreshSandbox;
+  }
+
+  effectiveAllowances(config: SandboxConfig): EffectiveAllowances {
+    return resolveAllowances(config, this.allowances, this.onceDomainRefCounts.keys());
+  }
+
+  readPolicy(filePath: string, config: SandboxConfig): "allow" | "deny" | "prompt" {
+    return decideReadPolicy(
+      filePath,
+      this.effectiveAllowances(config).readPaths,
+      config.filesystem?.denyRead ?? [],
+      this.defaultCwd,
+    );
+  }
+
+  isCurrentlyAllowed(kind: PermissionKind, target: string, config: SandboxConfig): boolean {
+    return KIND_DESCRIPTORS[kind].isAllowed(target, this.effectiveAllowances(config), this.defaultCwd);
+  }
+
+  onPermissionAsked(permissionId: string, metadata: Record<string, unknown> | undefined): void {
+    const token = metadata?.sandboxRequestId;
+    if (typeof token === "string") {
+      this.askedTokens.add(token);
+      this.permissionIdToToken.set(permissionId, token);
+    }
+  }
+
+  onPermissionReplied(requestID: string, reply: PermissionReplyValue): void {
+    const token = this.permissionIdToToken.get(requestID);
+    if (!token) return;
+    this.permissionIdToToken.delete(requestID);
+    const waiter = this.replyWaiters.get(token);
+    if (waiter) {
+      this.replyWaiters.delete(token);
+      waiter.resolve(reply);
+    } else {
+      this.replyByToken.set(token, reply);
+    }
+  }
+
+  cancelPendingPrompts(): void {
+    this.promptEpoch++;
+    const cancelled = new ToolError({
+      message: "Sandbox disabled; permission request cancelled.",
+    });
+    this.replyWaiters.clear();
+    for (const [token, reject] of this.cancelWaiters) {
+      this.cancelWaiters.delete(token);
+      reject(cancelled);
+    }
+    this.askedTokens.clear();
+    this.permissionIdToToken.clear();
+    this.replyByToken.clear();
+  }
+
+  clearOnceDomains(): void {
+    this.onceDomainRefCounts.clear();
+    this.callOnceDomains.clear();
+  }
+
+  async grantAllowance(
+    kind: PermissionKind,
+    value: string,
+    scope: PersistScope,
+    config: SandboxConfig = this.getConfigFn(),
+  ): Promise<GrantResult> {
+    const { globalPath, projectPath } = getConfigPaths(this.defaultCwd);
+    const targetFile = scope === "project" ? projectPath : globalPath;
+    const descriptor = KIND_DESCRIPTORS[kind];
+    const list = descriptor.selectList(this.allowances);
+    if (!list.includes(value)) list.push(value);
+
+    let persisted = scope === "session";
+    let errorMessage: string | undefined;
+    if (scope !== "session") {
+      try {
+        descriptor.persist(targetFile, value);
+        persisted = true;
+      } catch (error) {
+        errorMessage = error instanceof Error ? error.message : String(error);
+        console.error(`[opencode-sandbox] Warning: ${errorMessage}`);
+      }
+    }
+
+    await this.refreshSandboxFn(config);
+    return {
+      persisted,
+      configKey: descriptor.configKey,
+      ...(errorMessage ? { error: errorMessage } : {}),
+    };
+  }
+
+  private async retainOnceDomain(
+    callID: string,
+    domain: string,
+    config: SandboxConfig,
+  ): Promise<void> {
+    const prev = this.onceDomainRefCounts.get(domain) ?? 0;
+    this.onceDomainRefCounts.set(domain, prev + 1);
+    const list = this.callOnceDomains.get(callID) ?? [];
+    list.push(domain);
+    this.callOnceDomains.set(callID, list);
+    if (prev === 0) {
+      await this.refreshSandboxFn(config);
+    }
+  }
+
+  async releaseOnceDomains(callID: string): Promise<void> {
+    const domains = this.callOnceDomains.get(callID);
+    if (!domains || domains.length === 0) return;
+    this.callOnceDomains.delete(callID);
+    let changed = false;
+    for (const domain of domains) {
+      const count = (this.onceDomainRefCounts.get(domain) ?? 0) - 1;
+      if (count <= 0) {
+        this.onceDomainRefCounts.delete(domain);
+        changed = true;
+      } else {
+        this.onceDomainRefCounts.set(domain, count);
+      }
+    }
+    if (changed) {
+      await this.refreshSandboxFn();
+    }
+  }
+
+  private async waitForPermissionReply(
+    token: string,
+    replyPromise: Promise<PermissionReplyValue>,
+  ): Promise<PermissionReplyValue | undefined> {
+    const immediate = this.replyByToken.get(token);
+    if (immediate) return immediate;
+
+    if (this.askedTokens.has(token)) {
+      return Promise.race([replyPromise, delay(1000)]);
+    }
+
+    const settled = await Promise.race([replyPromise, delay(0)]);
+    if (settled) return settled;
+
+    if (this.askedTokens.has(token)) {
+      return Promise.race([replyPromise, delay(1000)]);
+    }
+    return undefined;
+  }
+
+  async assertSandboxPermission({
+    kind,
+    target,
+    meta,
+    reason,
+    persistOnceForSession = false,
+  }: {
+    kind: PermissionKind;
+    target: string;
+    meta: ToolCallMeta;
+    reason?: string;
+    persistOnceForSession?: boolean;
+  }): Promise<"allowed" | "once" | "always"> {
+    const startEpoch = this.promptEpoch;
+    let result: "allowed" | "once" | "always" = "once";
+
+    const run = this.promptTail.then(async () => {
+      if (!this.isEnabledFn() || this.promptEpoch !== startEpoch) {
+        throw new ToolError({ message: "Sandbox disabled; permission request cancelled." });
+      }
+
+      const latestConfig = this.getConfigFn();
+      if (this.isCurrentlyAllowed(kind, target, latestConfig)) {
+        result = "allowed";
+        return;
+      }
+
+      const token = randomUUID();
+      const action = KIND_DESCRIPTORS[kind].action;
+
+      const replyPromise = new Promise<PermissionReplyValue>((resolve) => {
+        this.replyWaiters.set(token, { resolve });
+      });
+      const cancelledPromise = new Promise<never>((_resolve, reject) => {
+        this.cancelWaiters.set(token, reject);
+      });
+
+      try {
+        const assertPromise = this.ctx.permission.assert({
+          sessionID: meta.sessionID as never,
+          ...(meta.agent ? { agent: meta.agent as never } : {}),
+          ...(meta.messageID && meta.callID
+            ? { source: { type: "tool", messageID: meta.messageID, id: meta.callID } }
+            : {}),
+          action,
+          resources: [target],
+          save: latestConfig.persistAlwaysTo === "session" ? [] : [target],
+          metadata: {
+            sandboxRequestId: token,
+            kind,
+            target,
+            ...(reason ? { reason } : {}),
+          },
+        });
+        assertPromise.catch(() => {});
+
+        await Promise.race([assertPromise, cancelledPromise]);
+
+        if (!this.isEnabledFn() || this.promptEpoch !== startEpoch) {
+          throw new ToolError({ message: "Sandbox disabled; permission request cancelled." });
+        }
+
+        const reply = await Promise.race([
+          this.waitForPermissionReply(token, replyPromise),
+          cancelledPromise,
+        ]);
+
+        if (reply === "always") {
+          const scope = latestConfig.persistAlwaysTo ?? "project";
+          await this.grantAllowance(kind, target, scope, latestConfig);
+          result = "always";
+          return;
+        }
+
+        if (persistOnceForSession) {
+          await this.grantAllowance(kind, target, "session", latestConfig);
+        } else if (kind === "domain" && meta.callID) {
+          await this.retainOnceDomain(meta.callID, target, latestConfig);
+        }
+        result = "once";
+      } finally {
+        this.askedTokens.delete(token);
+        this.replyWaiters.delete(token);
+        this.cancelWaiters.delete(token);
+        this.replyByToken.delete(token);
+        for (const [permId, tok] of this.permissionIdToToken) {
+          if (tok === token) this.permissionIdToToken.delete(permId);
+        }
+      }
+    });
+
+    this.promptTail = run.catch(() => {});
+    await run;
+    return result;
+  }
+
+  async enforceReadPath(
+    targetPath: string,
+    config: SandboxConfig,
+    meta: ToolCallMeta,
+  ): Promise<void> {
+    const policy = this.readPolicy(targetPath, config);
+    if (policy === "deny") {
+      throw sandboxDenyError("read", targetPath, "denyRead", this.defaultCwd);
+    }
+    if (policy === "prompt") {
+      await this.assertSandboxPermission({ kind: "read", target: targetPath, meta });
+    }
+  }
+
+  async enforceWritePath(
+    targetPath: string,
+    checkRead: boolean,
+    config: SandboxConfig,
+    meta: ToolCallMeta,
+  ): Promise<void> {
+    if (checkRead && this.readPolicy(targetPath, config) === "deny") {
+      throw sandboxDenyError("read", targetPath, "denyRead", this.defaultCwd);
+    }
+
+    const writeDecision = decideWritePolicy(
+      targetPath,
+      this.effectiveAllowances(config).writePaths,
+      config.filesystem?.denyWrite ?? [],
+      this.defaultCwd,
+    );
+    if (writeDecision === "deny") {
+      throw sandboxDenyError("write", targetPath, "denyWrite", this.defaultCwd);
+    }
+    if (writeDecision === "prompt") {
+      await this.assertSandboxPermission({ kind: "write", target: targetPath, meta });
+    }
+  }
+
+  enforceDeniedDomains(command: string, config: SandboxConfig): string[] {
+    const domains = extractDomainsFromCommand(command);
+    const deniedDomains = config.network?.deniedDomains ?? [];
+    for (const domain of domains) {
+      if (domainIsAllowed(domain, deniedDomains)) {
+        throw sandboxDenyError("network", domain, "deniedDomains", this.defaultCwd);
+      }
+    }
+    return domains;
+  }
+
+  async enforceCommandDomains(
+    command: string,
+    config: SandboxConfig,
+    meta: ToolCallMeta,
+  ): Promise<void> {
+    if (!this.isInitializedFn() || config.network?.disabled || !command) return;
+    const domains = this.enforceDeniedDomains(command, config);
+    for (const domain of domains) {
+      if (!domainIsAllowed(domain, this.effectiveAllowances(config).domains)) {
+        await this.assertSandboxPermission({ kind: "domain", target: domain, meta });
+      }
+    }
+  }
+
+  getStatusSnapshot(sessionID?: string) {
+    const config = this.getConfigFn();
+    const effective = this.effectiveAllowances(config);
+    return {
+      enabled: this.isEnabledFn(),
+      cwd: this.getSessionCwdFn(sessionID),
+      projectRoot: this.defaultCwd,
+      network: {
+        disabled: config.network?.disabled ?? false,
+        allowedDomains: effective.domains,
+        deniedDomains: config.network?.deniedDomains ?? [],
+      },
+      filesystem: {
+        disabled: config.filesystem?.disabled ?? false,
+        allowRead: effective.readPaths,
+        allowWrite: effective.writePaths,
+        denyRead: config.filesystem?.denyRead ?? [],
+        denyWrite: config.filesystem?.denyWrite ?? [],
+      },
+      sessionGrants: {
+        domains: [...this.allowances.domains],
+        readPaths: [...this.allowances.readPaths],
+        writePaths: [...this.allowances.writePaths],
+      },
+    };
+  }
+
+  async requestAccess(input: {
+    kind: PermissionKind;
+    target: string;
+    reason: string;
+    meta: ToolCallMeta;
+    signal?: AbortSignal;
+  }) {
+    if (!input.target.trim() || !input.reason.trim()) {
+      throw new ToolError({ message: "Target and reason must not be empty." });
+    }
+    if (input.signal?.aborted) {
+      throw new ToolError({ message: "Access request cancelled." });
+    }
+
+    const sessionCwd = this.getSessionCwdFn(input.meta.sessionID);
+    const target =
+      input.kind === "domain"
+        ? input.target.trim()
+        : canonicalizePath(input.target, sessionCwd);
+    const config = this.getConfigFn();
+    const effective = this.effectiveAllowances(config);
+
+    if (KIND_DESCRIPTORS[input.kind].isExplicitlyDenied(target, config, this.defaultCwd, effective)) {
+      throw new ToolError({
+        message: `Sandbox: ${input.kind} access to "${target}" is explicitly denied.`,
+      });
+    }
+
+    const alreadyAllowed =
+      (input.kind === "domain" && Boolean(config.network?.disabled)) ||
+      this.isCurrentlyAllowed(input.kind, target, config);
+
+    if (alreadyAllowed) {
+      return {
+        content: `Access already allowed: ${input.kind} ${JSON.stringify(target)}.`,
+        metadata: { kind: input.kind, target, alreadyAllowed: true },
+      };
+    }
+
+    const outcome = await this.assertSandboxPermission({
+      kind: input.kind,
+      target,
+      meta: input.meta,
+      reason: input.reason,
+      persistOnceForSession: true,
+    });
+
+    if (outcome === "allowed") {
+      return {
+        content: `Access already allowed: ${input.kind} ${JSON.stringify(target)}.`,
+        metadata: { kind: input.kind, target, alreadyAllowed: true },
+      };
+    }
+
+    const scopeLabel = outcome === "always" ? (config.persistAlwaysTo ?? "project") : "session";
+    return {
+      content:
+        `Access approved: ${input.kind} ${JSON.stringify(target)}.\n` +
+        `Rule: ${JSON.stringify(target)}\nScope: ${scopeLabel}`,
+      metadata: { kind: input.kind, target, rule: target, scope: scopeLabel },
+    };
+  }
+}

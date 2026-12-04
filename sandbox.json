@@ -1,0 +1,44 @@
+{
+  "enabled": true,
+  "sandboxUserShell": true,
+  "enableAccessRequestTool": false,
+  "allowBrowserProcess": true,
+  "network": {
+    "allowLocalBinding": true,
+    "allowUnauthenticatedSocksProxy": true,
+    "allowAllUnixSockets": true,
+    "allowedDomains": [
+      "localhost",
+      "127.0.0.1",
+      "*.npmjs.org",
+      "*.pypi.org",
+      "*.github.com",
+      "raw.githubusercontent.com",
+      "mcp.context7.com"
+    ],
+    "deniedDomains": []
+  },
+  "filesystem": {
+    "denyRead": [
+      "/Users",
+      "/home"
+    ],
+    "allowRead": [
+      ".",
+      "~/.config",
+      "~/.local",
+      "~/.cache",
+      "~/Library"
+    ],
+    "allowWrite": [
+      ".",
+      "/tmp"
+    ],
+    "denyWrite": [
+      ".env",
+      ".env.*",
+      "*.pem",
+      "*.key"
+    ]
+  }
+}

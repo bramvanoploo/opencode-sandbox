@@ -1,0 +1,55 @@
+{
+  "name": "opencode-sandbox",
+  "version": "0.1.0",
+  "description": "OS-level sandboxing plugin for OpenCode with native permission prompts",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "sandbox",
+    "bubblewrap",
+    "sandbox-exec"
+  ],
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./server": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./tui": {
+      "types": "./dist/tui.d.ts",
+      "import": "./dist/tui.js"
+    },
+    "./rpc": {
+      "types": "./dist/rpc.d.ts",
+      "import": "./dist/rpc.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "sandbox.json"
+  ],
+  "license": "MIT",
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "check": "tsc --noEmit",
+    "test": "tsc -p tsconfig.test.json && node --test .test-build/test/*.test.js",
+    "test:coverage": "tsc -p tsconfig.test.json && node --test --experimental-test-coverage --test-coverage-include='.test-build/src/**' .test-build/test/*.test.js",
+    "all": "npm run check && npm run build && npm test"
+  },
+  "dependencies": {
+    "@carderne/sandbox-runtime": "^0.0.81",
+    "@opencode/plugin": "^2.4.4"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.3"
+  }
+}

@@ -1,0 +1,1119 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import type { ISandboxManager } from "@carderne/sandbox-runtime";
+import { Error as ToolError } from "@opencode/plugin/promise/tool";
+import { createSandboxPlugin } from "../src/plugin.js";
+
+type AnyFn = (...args: any[]) => any;
+
+function createMockManager(): {
+  manager: ISandboxManager;
+  state: {
+    initialized: boolean;
+    configs: any[];
+    wraps: Array<{ command: string; shell?: string }>;
+    cleanups: number;
+    resets: number;
+  };
+} {
+  const state = {
+    initialized: false,
+    configs: [] as any[],
+    wraps: [] as Array<{ command: string; shell?: string }>,
+    cleanups: 0,
+    resets: 0,
+  };
+  const manager = {
+    initialize: async (cfg: any) => {
+      state.initialized = true;
+      state.configs.push(cfg);
+    },
+    updateConfig: (cfg: any) => {
+      state.configs.push(cfg);
+    },
+    wrapWithSandbox: async (command: string, shell?: string) => {
+      state.wraps.push({ command, shell });
+      return `SANDBOX(${command})`;
+    },
+    cleanupAfterCommand: () => {
+      state.cleanups++;
+    },
+    reset: async () => {
+      state.resets++;
+      state.initialized = false;
+    },
+    getSocksProxyPort: () => undefined,
+  } as unknown as ISandboxManager;
+  return { manager, state };
+}
+
+function createHarness(
+  cwd: string,
+  options: {
+    pluginOptions?: Record<string, unknown>;
+    permissionHandler?: (
+      req: any,
+    ) =>
+      | "once"
+      | "always"
+      | "reject"
+      | "auto"
+      | Promise<"once" | "always" | "reject" | "auto">;
+    delayedReplyMs?: number;
+    platform?: NodeJS.Platform;
+    createManager?: () => ISandboxManager;
+  } = {},
+) {
+  const { manager, state } = createMockManager();
+  const toolHooks = new Map<string, AnyFn[]>();
+  const shellHooks = new Map<string, AnyFn[]>();
+  const registeredTools = new Map<string, any>();
+  const registeredCommands = new Map<string, any>();
+  const rpcHandlers = new Map<string, AnyFn>();
+  const rpcEmits: Array<{ name: string; data: any }> = [];
+  const syntheticMessages: Array<{ sessionID: string; text: string }> = [];
+  const permissionRequests: any[] = [];
+  const askedTokens: any[] = [];
+  const listeners: Array<(event: any) => void> = [];
+  let permCounter = 0;
+
+  const pushEvent = (event: any) => {
+    for (const listener of listeners) listener(event);
+  };
+
+  const ctx = {
+    location: {
+      directory: cwd,
+      project: { id: "proj_1", directory: cwd, canonical: cwd },
+    },
+    options: options.pluginOptions ?? {},
+    event: {
+      subscribe: ({ signal }: { signal?: AbortSignal } = {}) => ({
+        async *[Symbol.asyncIterator]() {
+          const queue: any[] = [];
+          let resolveNext: ((res: IteratorResult<any>) => void) | undefined;
+          let done = false;
+
+          const onEvent = (ev: any) => {
+            if (done) return;
+            if (resolveNext) {
+              const r = resolveNext;
+              resolveNext = undefined;
+              r({ value: ev, done: false });
+            } else {
+              queue.push(ev);
+            }
+          };
+          listeners.push(onEvent);
+          signal?.addEventListener("abort", () => {
+            done = true;
+            if (resolveNext) {
+              const r = resolveNext;
+              resolveNext = undefined;
+              r({ value: undefined, done: true });
+            }
+          });
+
+          while (!done) {
+            if (queue.length > 0) {
+              yield queue.shift();
+            } else {
+              const next = await new Promise<IteratorResult<any>>((resolve) => {
+                resolveNext = resolve;
+              });
+              if (next.done) return;
+              yield next.value;
+            }
+          }
+        },
+      }),
+    },
+    rpc: {
+      register: async (_def: any, handlers: Record<string, AnyFn>) => {
+        for (const [k, v] of Object.entries(handlers)) rpcHandlers.set(k, v);
+        return {
+          dispose: async () => {},
+          events: {
+            emit: async (name: string, data: any) => {
+              rpcEmits.push({ name, data });
+            },
+          },
+        };
+      },
+    },
+    tool: {
+      transform: async (cb: (editor: any) => void) => {
+        cb({
+          add: (tool: any) => registeredTools.set(tool.name, tool),
+          update: () => {},
+          remove: (id: string) => registeredTools.delete(id),
+          list: () => [...registeredTools.values()],
+          get: (id: string) => registeredTools.get(id),
+          namespace: () => {},
+        });
+        return { dispose: async () => {} };
+      },
+      hook: async (name: string, cb: AnyFn) => {
+        const list = toolHooks.get(name) ?? [];
+        list.push(cb);
+        toolHooks.set(name, list);
+        return { dispose: async () => {} };
+      },
+    },
+    command: {
+      transform: async (cb: (editor: any) => void) => {
+        cb({
+          add: (cmd: any) => registeredCommands.set(cmd.name, cmd),
+        });
+        return { dispose: async () => {} };
+      },
+    },
+    shell: {
+      hook: async (name: string, cb: AnyFn) => {
+        const list = shellHooks.get(name) ?? [];
+        list.push(cb);
+        shellHooks.set(name, list);
+        return { dispose: async () => {} };
+      },
+    },
+    session: {
+      synthetic: async (input: { sessionID: string; text: string }) => {
+        syntheticMessages.push(input);
+      },
+    },
+    permission: {
+      assert: async (req: any) => {
+        permissionRequests.push(req);
+        const decision = options.permissionHandler
+          ? await options.permissionHandler(req)
+          : "reject";
+        if (decision === "auto") return;
+
+        const permId = `per_${++permCounter}`;
+        askedTokens.push(permId);
+        pushEvent({
+          type: "permission.asked",
+          location: { directory: cwd },
+          data: { id: permId, ...req },
+        });
+        if (options.delayedReplyMs) {
+          setTimeout(() => {
+            pushEvent({
+              type: "permission.replied",
+              location: { directory: cwd },
+              data: { sessionID: req.sessionID, requestID: permId, reply: decision },
+            });
+          }, options.delayedReplyMs);
+          if (decision === "reject") {
+            throw new ToolError({ message: "Permission rejected by user." });
+          }
+          return;
+        }
+        // Yield a microtask so event loop subscriber receives permission.asked before replied.
+        await new Promise((r) => setTimeout(r, 0));
+        pushEvent({
+          type: "permission.replied",
+          location: { directory: cwd },
+          data: { sessionID: req.sessionID, requestID: permId, reply: decision },
+        });
+        await new Promise((r) => setTimeout(r, 0));
+
+        if (decision === "reject") {
+          throw new ToolError({ message: "Permission rejected by user." });
+        }
+      },
+    },
+  };
+
+  const plugin = createSandboxPlugin({
+    createManager: options.createManager ?? (() => manager),
+    platform: options.platform ?? "linux",
+    nodeVersion: "24.0.0",
+  });
+
+  return {
+    state,
+    registeredTools,
+    registeredCommands,
+    rpcHandlers,
+    rpcEmits,
+    syntheticMessages,
+    permissionRequests,
+    emitEvent: pushEvent,
+    async start() {
+      const cleanup = await plugin.setup(ctx as any);
+      // Let background event loop subscribe.
+      await new Promise((r) => setTimeout(r, 0));
+      return cleanup as () => Promise<void>;
+    },
+    async runToolBefore(tool: string, input: any, id = "call_1", sessionID = "ses_1") {
+      const event = {
+        tool,
+        input,
+        id,
+        sessionID,
+        agent: "build",
+        messageID: "msg_1",
+        codemode: false,
+      };
+      for (const hook of toolHooks.get("execute.before") ?? []) {
+        await hook(event);
+      }
+      return event;
+    },
+    async runToolAfter(
+      tool: string,
+      input: any,
+      status: "completed" | "error" = "completed",
+      opts: { id?: string; sessionID?: string; result?: any; error?: any } = {},
+    ) {
+      const event: any = {
+        tool,
+        input,
+        id: opts.id ?? "call_1",
+        sessionID: opts.sessionID ?? "ses_1",
+        agent: "build",
+        messageID: "msg_1",
+        codemode: false,
+        status,
+        ...(status === "completed"
+          ? { result: opts.result ?? { content: "ok" } }
+          : { error: opts.error ?? new ToolError({ message: "boom" }) }),
+      };
+      for (const hook of toolHooks.get("execute.after") ?? []) {
+        await hook(event);
+      }
+      return event;
+    },
+    async runShellBefore(command: string, shellCwd = cwd) {
+      const event = {
+        command,
+        cwd: shellCwd,
+        timeout: 10000,
+        shell: "/bin/bash",
+        env: {} as Record<string, string | undefined>,
+      };
+      for (const hook of shellHooks.get("create.before") ?? []) {
+        await hook(event);
+      }
+      return event;
+    },
+  };
+}
+
+function setupTempEnv(t: test.TestContext) {
+  const root = mkdtempSync(join(tmpdir(), "opencode-sandbox-plugin-"));
+  const globalDir = join(root, "global");
+  const projectDir = join(root, "project");
+  mkdirSync(globalDir);
+  mkdirSync(join(projectDir, ".opencode"), { recursive: true });
+  const prevConfigDir = process.env.OPENCODE_CONFIG_DIR;
+  const prevNoSandbox = process.env.OPENCODE_NO_SANDBOX;
+  process.env.OPENCODE_CONFIG_DIR = globalDir;
+  delete process.env.OPENCODE_NO_SANDBOX;
+
+  t.after(() => {
+    if (prevConfigDir === undefined) delete process.env.OPENCODE_CONFIG_DIR;
+    else process.env.OPENCODE_CONFIG_DIR = prevConfigDir;
+    if (prevNoSandbox === undefined) delete process.env.OPENCODE_NO_SANDBOX;
+    else process.env.OPENCODE_NO_SANDBOX = prevNoSandbox;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  return { root, globalDir, projectDir };
+}
+
+test("blocks denyRead and denyWrite without prompting, allows project files", async (t) => {
+  const { projectDir } = setupTempEnv(t);
+  writeFileSync(join(projectDir, ".env"), "SECRET=1\n");
+  writeFileSync(join(projectDir, "readme.md"), "# hi\n");
+
+  const h = createHarness(projectDir);
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  assert.equal(h.state.initialized, true);
+
+  // Allowed read/write/edit inside project.
+  await h.runToolBefore("read", { path: "readme.md" });
+  await h.runToolBefore("write", { path: "out.txt", content: "hi" });
+  await h.runToolBefore("edit", { path: "readme.md", oldString: "hi", newString: "bye" });
+  assert.equal(h.permissionRequests.length, 0);
+
+  // denyWrite blocks write & edit without prompting.
+  await assert.rejects(() => h.runToolBefore("write", { path: ".env", content: "x" }), /denyWrite/);
+  await assert.rejects(() => h.runToolBefore("edit", { path: ".env" }), /denyWrite/);
+  await assert.rejects(() => h.runToolBefore("write", { path: "cert.pem", content: "x" }), /denyWrite/);
+  assert.equal(h.permissionRequests.length, 0);
+
+  // denyRead blocks read and edit when configured inside project.
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({ filesystem: { denyRead: [".env"] } }),
+  );
+  await assert.rejects(() => h.runToolBefore("read", { path: ".env" }), /denyRead/);
+  await assert.rejects(() => h.runToolBefore("edit", { path: ".env" }), /denyRead/);
+  assert.equal(h.permissionRequests.length, 0);
+});
+
+test("native permission prompt: reject blocks, once allows once, always persists to project sandbox.json", async (t) => {
+  const { root, projectDir } = setupTempEnv(t);
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({ filesystem: { allowWrite: ["."] } }),
+  );
+  const outsideFile = join(root, "outside.txt");
+  writeFileSync(outsideFile, "outside");
+
+  // 1. Reject blocks the read without persisting.
+  let decision: "once" | "always" | "reject" = "reject";
+  const h = createHarness(projectDir, { permissionHandler: () => decision });
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  await assert.rejects(() => h.runToolBefore("read", { path: outsideFile }), /rejected/);
+  assert.equal(h.permissionRequests.length, 1);
+  assert.equal(h.permissionRequests[0].action, "sandbox_read");
+
+  // 2. Once allows this call, but subsequent call prompts again.
+  decision = "once";
+  await h.runToolBefore("read", { path: outsideFile });
+  assert.equal(h.permissionRequests.length, 2);
+
+  // 3. Always persists to .opencode/sandbox.json and skips prompt on next call.
+  decision = "always";
+  await h.runToolBefore("read", { path: outsideFile });
+  assert.equal(h.permissionRequests.length, 3);
+
+  await h.runToolBefore("read", { path: outsideFile });
+  assert.equal(h.permissionRequests.length, 3);
+
+  const saved = JSON.parse(readFileSync(join(projectDir, ".opencode", "sandbox.json"), "utf8"));
+  assert.ok(saved.filesystem.allowRead.includes(outsideFile));
+});
+
+test("shell domain prompting: once retains temporary domain until execute.after; always persists", async (t) => {
+  const { projectDir } = setupTempEnv(t);
+  let decision: "once" | "always" | "reject" = "once";
+  const h = createHarness(projectDir, { permissionHandler: () => decision });
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  // Denied domain fails without prompting.
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({ network: { deniedDomains: ["evil.example"] } }),
+  );
+  await assert.rejects(
+    () => h.runToolBefore("shell", { command: "curl https://evil.example/data" }, "call_denied"),
+    /deniedDomains/,
+  );
+  assert.equal(h.permissionRequests.length, 0);
+
+  // Unlisted domain prompts; "once" adds to runtime config until execute.after releases it.
+  await h.runToolBefore("shell", { command: "curl https://once.example/data" }, "call_once");
+  assert.equal(h.permissionRequests.length, 1);
+  assert.equal(h.permissionRequests[0].action, "sandbox_domain");
+  assert.ok(h.state.configs.at(-1).network.allowedDomains.includes("once.example"));
+
+  // Shell hook wraps command and sets NODE_USE_ENV_PROXY.
+  const shellEv = await h.runShellBefore("curl https://once.example/data");
+  assert.equal(shellEv.command, "SANDBOX(curl https://once.example/data)");
+  assert.equal(shellEv.env.NODE_USE_ENV_PROXY, "1");
+
+  // execute.after releases the temporary "once" domain and calls cleanupAfterCommand.
+  await h.runToolAfter("shell", { command: "curl https://once.example/data" }, "completed", {
+    id: "call_once",
+  });
+  assert.equal(h.state.cleanups, 1);
+  assert.equal(h.state.configs.at(-1).network.allowedDomains.includes("once.example"), false);
+
+  // "always" persists to .opencode/sandbox.json.
+  decision = "always";
+  await h.runToolBefore("bash", { command: "curl https://always.example/api" }, "call_always");
+  const saved = JSON.parse(readFileSync(join(projectDir, ".opencode", "sandbox.json"), "utf8"));
+  assert.ok(saved.network.allowedDomains.includes("always.example"));
+});
+
+test("sandboxUserShell: false skips wrapping non-tool shell invocations", async (t) => {
+  const { projectDir } = setupTempEnv(t);
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({ sandboxUserShell: false }),
+  );
+
+  const h = createHarness(projectDir);
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  // Without an active `shell` tool call, command is not wrapped.
+  const userShell = await h.runShellBefore("ls");
+  assert.equal(userShell.command, "ls");
+
+  // With an active `shell` tool call, command IS wrapped.
+  await h.runToolBefore("shell", { command: "ls" }, "call_tool_shell");
+  const toolShell = await h.runShellBefore("ls");
+  assert.equal(toolShell.command, "SANDBOX(ls)");
+  await h.runToolAfter("shell", { command: "ls" }, "completed", { id: "call_tool_shell" });
+});
+
+test("patch, glob, grep, list, and Operation not permitted error formatting", async (t) => {
+  const { root, projectDir } = setupTempEnv(t);
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({ filesystem: { allowWrite: ["."] } }),
+  );
+  const outsideDir = join(root, "outside");
+  mkdirSync(outsideDir);
+
+  const h = createHarness(projectDir, { permissionHandler: () => "reject" });
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  // glob/grep/list without path (defaults to cwd) are allowed; outside cwd prompts.
+  await h.runToolBefore("glob", { pattern: "*.ts" });
+  await assert.rejects(() => h.runToolBefore("grep", { pattern: "foo", path: outsideDir }));
+
+  // patch blocks denyWrite paths (.env).
+  await assert.rejects(
+    () =>
+      h.runToolBefore("patch", {
+        patchText: "*** Begin Patch\n*** Update File: .env\n@@\n-a\n+b\n*** End Patch",
+      }),
+    /denyWrite/,
+  );
+
+  // execute.after annotates Operation not permitted errors.
+  const afterEv = await h.runToolAfter("shell", { command: "touch /etc/x" }, "error", {
+    error: new ToolError({ message: "Operation not permitted" }),
+  });
+  assert.ok(afterEv.error.message.includes("OS-level sandbox restriction"));
+});
+
+test("enableAccessRequestTool registers sandbox_status and sandbox_request_access", async (t) => {
+  const { root, projectDir } = setupTempEnv(t);
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({ enableAccessRequestTool: true, filesystem: { allowWrite: ["."] } }),
+  );
+  const outsideFile = join(root, "secret.txt");
+  writeFileSync(outsideFile, "data");
+
+  let decision: "once" | "always" | "reject" = "once";
+  const h = createHarness(projectDir, { permissionHandler: () => decision });
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  const statusTool = h.registeredTools.get("sandbox_status");
+  const reqTool = h.registeredTools.get("sandbox_request_access");
+  assert.ok(statusTool);
+  assert.ok(reqTool);
+
+  const toolCtx = {
+    sessionID: "ses_1",
+    messageID: "msg_1",
+    agent: "build",
+    id: "call_req",
+    signal: new AbortController().signal,
+    progress: async () => {},
+  };
+
+  const statusRes = await statusTool.execute({}, toolCtx);
+  const parsedStatus = JSON.parse(statusRes.content);
+  assert.equal(parsedStatus.enabled, true);
+
+  // Hard denyWrite throws without prompting.
+  await assert.rejects(
+    () => reqTool.execute({ kind: "write", target: ".env", reason: "test" }, toolCtx),
+    /explicitly denied/,
+  );
+  assert.equal(h.permissionRequests.length, 0);
+
+  // Already allowed path does not prompt.
+  const alreadyRes = await reqTool.execute(
+    { kind: "read", target: "package.json", reason: "inspect" },
+    toolCtx,
+  );
+  assert.ok(alreadyRes.content.includes("already allowed"));
+  assert.equal(h.permissionRequests.length, 0);
+
+  // Unlisted path prompts and "once" grants session access so subsequent read skips prompt.
+  const grantedRes = await reqTool.execute(
+    { kind: "read", target: outsideFile, reason: "need it" },
+    toolCtx,
+  );
+  assert.ok(grantedRes.content.includes("Access approved"));
+  assert.ok(grantedRes.content.includes("Scope: session"));
+  assert.equal(h.permissionRequests.length, 1);
+
+  await h.runToolBefore("read", { path: outsideFile });
+  assert.equal(h.permissionRequests.length, 1);
+});
+
+test("commands and RPC control enable, disable, toggle, status, and allow", async (t) => {
+  const { projectDir } = setupTempEnv(t);
+  const h = createHarness(projectDir);
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  await h.registeredCommands.get("sandbox")!.execute({
+    sessionID: "ses_1",
+    prompt: { text: "" },
+    delivery: "steer",
+  });
+  assert.ok(h.syntheticMessages.at(-1)!.text.includes("Sandbox Configuration"));
+
+  await h.registeredCommands.get("sandbox-disable")!.execute({
+    sessionID: "ses_1",
+    prompt: { text: "" },
+    delivery: "steer",
+  });
+  assert.equal(h.syntheticMessages.at(-1)!.text, "Sandbox disabled");
+  assert.equal((await h.rpcHandlers.get("status")!({})).enabled, false);
+
+  const toggled = await h.rpcHandlers.get("toggle")!({});
+  assert.equal(toggled.enabled, true);
+
+  await h.registeredCommands.get("sandbox-allow")!.execute({
+    sessionID: "ses_1",
+    prompt: { text: "domain api.custom.dev project" },
+    delivery: "steer",
+  });
+  const saved = JSON.parse(readFileSync(join(projectDir, ".opencode", "sandbox.json"), "utf8"));
+  assert.ok(saved.network.allowedDomains.includes("api.custom.dev"));
+});
+
+test("OPENCODE_NO_SANDBOX=1 starts disabled", async (t) => {
+  const { projectDir } = setupTempEnv(t);
+  process.env.OPENCODE_NO_SANDBOX = "1";
+
+  const h = createHarness(projectDir);
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  assert.equal(h.state.initialized, false);
+  assert.equal((await h.rpcHandlers.get("status")!({})).enabled, false);
+});
+
+test("cd tool checks readPolicy, keeps defaultCwd config, and session.deleted cleans up", async (t) => {
+  const { root, projectDir } = setupTempEnv(t);
+  const outsideDir = join(root, "outside-cd");
+  const subDir = join(projectDir, "sub");
+  mkdirSync(join(outsideDir, ".opencode"), { recursive: true });
+  mkdirSync(subDir, { recursive: true });
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({ filesystem: { allowWrite: ["."], denyRead: [".env"] } }),
+  );
+  // Rogue sandbox.json in outsideDir must never be loaded even if cd enters it.
+  writeFileSync(
+    join(outsideDir, ".opencode", "sandbox.json"),
+    JSON.stringify({ enabled: false }),
+  );
+  writeFileSync(join(outsideDir, "secret.txt"), "secret");
+  writeFileSync(join(projectDir, ".env"), "SECRET=1");
+
+  let decision: "once" | "always" | "reject" = "reject";
+  const h = createHarness(projectDir, { permissionHandler: () => decision });
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  // Moving to an outside directory prompts and rejects when denied.
+  await assert.rejects(() => h.runToolBefore("cd", { path: outsideDir }), /rejected/);
+
+  // Moving into an allowed project subdir works and resolves relative paths against subDir,
+  // while still honoring projectRoot denyRead rules.
+  await h.runToolBefore("cd", { path: "sub" });
+  await h.runToolAfter("cd", { path: "sub" }, "completed", { result: { output: { cwd: subDir } } });
+  await assert.rejects(() => h.runToolBefore("read", { path: "../.env" }), /denyRead/);
+
+  // Even if an outside cd is approved "once", rogue .opencode/sandbox.json there is ignored
+  // and files inside projectRoot remain governed by projectRoot config.
+  decision = "once";
+  await h.runToolBefore("cd", { path: outsideDir });
+  await h.runToolAfter("cd", { path: outsideDir }, "completed", {
+    result: { output: { cwd: outsideDir } },
+  });
+  decision = "reject";
+  await assert.rejects(
+    () => h.runToolBefore("write", { path: "newfile.txt", content: "x" }),
+    /rejected/,
+  );
+
+  // session.deleted clears the session's cwd back to projectDir.
+  h.emitEvent({
+    type: "session.deleted",
+    location: { directory: projectDir },
+    data: { sessionID: "ses_1" },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  await h.runToolBefore("write", { path: "inside.txt", content: "ok" });
+});
+
+test("shell custom cwd is checked and never shifts shared OS sandbox baseCwd", async (t) => {
+  const { root, projectDir } = setupTempEnv(t);
+  const outsideDir = join(root, "outside-shell");
+  mkdirSync(outsideDir);
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({ filesystem: { allowWrite: ["."] } }),
+  );
+
+  let decision: "once" | "always" | "reject" = "reject";
+  const h = createHarness(projectDir, { permissionHandler: () => decision });
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  // Custom cwd outside allowRead prompts and blocks on reject.
+  await assert.rejects(
+    () => h.runToolBefore("shell", { command: "ls", cwd: outsideDir }, "call_cwd_deny"),
+    /rejected/,
+  );
+
+  // When allowed + a once-domain runs in outsideDir, sandboxManager keeps projectDir as allowWrite.
+  decision = "once";
+  await h.runToolBefore(
+    "shell",
+    { command: "curl https://temp.example/api", cwd: outsideDir },
+    "call_cwd_ok",
+  );
+  const latestCfg = h.state.configs.at(-1);
+  assert.ok(latestCfg.filesystem.allowWrite.includes(projectDir));
+  assert.equal(latestCfg.filesystem.allowWrite.includes(outsideDir), false);
+  await h.runToolAfter("shell", { command: "curl https://temp.example/api" }, "completed", {
+    id: "call_cwd_ok",
+  });
+});
+
+test("delayed permission.replied after assert() resolves still persists Allow always", async (t) => {
+  const { root, projectDir } = setupTempEnv(t);
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({ filesystem: { allowWrite: ["."] } }),
+  );
+  const outsideFile = join(root, "delayed.txt");
+  writeFileSync(outsideFile, "hi");
+
+  const h = createHarness(projectDir, {
+    permissionHandler: () => "always",
+    delayedReplyMs: 20,
+  });
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  await h.runToolBefore("read", { path: outsideFile });
+  const saved = JSON.parse(readFileSync(join(projectDir, ".opencode", "sandbox.json"), "utf8"));
+  assert.ok(saved.filesystem.allowRead.includes(outsideFile));
+});
+
+test("sandboxUserShell: false distinguishes concurrent user shell from AI shell by command+cwd", async (t) => {
+  const { projectDir } = setupTempEnv(t);
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({ sandboxUserShell: false }),
+  );
+
+  const h = createHarness(projectDir);
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  // AI shell call "npm test" is pending, while user runs a different command "ls".
+  await h.runToolBefore("shell", { command: "npm test" }, "call_ai_1");
+  const userEv = await h.runShellBefore("ls");
+  assert.equal(userEv.command, "ls");
+
+  const aiEv = await h.runShellBefore("npm test");
+  assert.equal(aiEv.command, "SANDBOX(npm test)");
+  await h.runToolAfter("shell", { command: "npm test" }, "completed", { id: "call_ai_1" });
+});
+
+test("parallel prompts to the same path serialize and reuse first always grant", async (t) => {
+  const { root, projectDir } = setupTempEnv(t);
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({ filesystem: { allowWrite: ["."] } }),
+  );
+  const outsideFile = join(root, "parallel.txt");
+  writeFileSync(outsideFile, "data");
+
+  const h = createHarness(projectDir, {
+    permissionHandler: async () => {
+      await new Promise((r) => setTimeout(r, 15));
+      return "always" as const;
+    },
+  });
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  await Promise.all([
+    h.runToolBefore("read", { path: outsideFile }, "call_p1"),
+    h.runToolBefore("read", { path: outsideFile }, "call_p2"),
+  ]);
+  assert.equal(h.permissionRequests.length, 1);
+});
+
+test("persistAlwaysTo supports global and session scopes", async (t) => {
+  const { root, globalDir, projectDir } = setupTempEnv(t);
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({ persistAlwaysTo: "global", filesystem: { allowWrite: ["."] } }),
+  );
+  const outsideA = join(root, "global-a.txt");
+  const outsideB = join(root, "session-b.txt");
+  writeFileSync(outsideA, "a");
+  writeFileSync(outsideB, "b");
+
+  const h = createHarness(projectDir, { permissionHandler: () => "always" });
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  await h.runToolBefore("read", { path: outsideA });
+  const globalSaved = JSON.parse(readFileSync(join(globalDir, "sandbox.json"), "utf8"));
+  assert.ok(globalSaved.filesystem.allowRead.includes(outsideA));
+
+  // Switch to session scope: approved in memory, not written to project or global files.
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({ persistAlwaysTo: "session", filesystem: { allowWrite: ["."] } }),
+  );
+  await h.runToolBefore("read", { path: outsideB });
+  await h.runToolBefore("read", { path: outsideB });
+  assert.equal(h.permissionRequests.length, 2);
+  const projectSaved = JSON.parse(readFileSync(join(projectDir, ".opencode", "sandbox.json"), "utf8"));
+  assert.equal(projectSaved.filesystem.allowRead, undefined);
+});
+
+test("unsupported platform and initialization errors emit warnings/errors without crashing", async (t) => {
+  const { projectDir } = setupTempEnv(t);
+
+  const winHarness = createHarness(projectDir, { platform: "win32" });
+  const cleanupWin = await winHarness.start();
+  t.after(cleanupWin);
+  assert.equal(winHarness.state.initialized, false);
+  assert.ok(winHarness.rpcEmits.some((e) => e.name === "notify" && e.data.variant === "warning"));
+
+  const failingHarness = createHarness(projectDir, {
+    createManager: () =>
+      ({
+        initialize: async () => {
+          throw new Error("ripgrep (rg) not found");
+        },
+        reset: async () => {},
+      }) as unknown as ISandboxManager,
+  });
+  const cleanupFail = await failingHarness.start();
+  t.after(cleanupFail);
+  assert.equal(failingHarness.state.initialized, false);
+  assert.ok(
+    failingHarness.rpcEmits.some(
+      (e) => e.name === "notify" && e.data.variant === "error" && e.data.message.includes("rg"),
+    ),
+  );
+});
+
+test("READ_TOOLS without explicit path enforce readPolicy on sessionCwd", async (t) => {
+  const { projectDir } = setupTempEnv(t);
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({ filesystem: { allowRead: [], allowWrite: [] } }),
+  );
+
+  const h = createHarness(projectDir, { permissionHandler: () => "reject" });
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  await assert.rejects(() => h.runToolBefore("glob", { pattern: "*.ts" }), /rejected/);
+  await assert.rejects(() => h.runToolBefore("grep", { pattern: "foo" }), /rejected/);
+  await assert.rejects(() => h.runToolBefore("list", {}), /rejected/);
+});
+
+test("symlinked defaultCwd matches events, handles shell({ cwd: '.' }), and non-local cd resets sessionCwd", async (t) => {
+  const { root, projectDir } = setupTempEnv(t);
+  const linkDir = join(root, "project-link");
+  symlinkSync(projectDir, linkDir);
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({ filesystem: { allowWrite: ["."] } }),
+  );
+  const outsideFile = join(root, "outside-sym.txt");
+  writeFileSync(outsideFile, "x");
+
+  const h = createHarness(linkDir, { permissionHandler: () => "always" });
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  // shell({ cwd: "." }) does not spuriously prompt even when allowRead is not consulted for "."
+  await h.runToolBefore("shell", { command: "ls", cwd: "." }, "call_sym_shell");
+  assert.equal(h.permissionRequests.length, 0);
+
+  // Event location using symlinked path still correlates "always" reply.
+  await h.runToolBefore("read", { path: outsideFile });
+  const saved = JSON.parse(readFileSync(join(projectDir, ".opencode", "sandbox.json"), "utf8"));
+  assert.ok(saved.filesystem.allowRead.includes(outsideFile));
+
+  // Remote cd output resets sessionCwd back to defaultCwd instead of creating bogus local path.
+  await h.runToolAfter("cd", { path: "gpu:/work" }, "completed", {
+    result: { output: { cwd: "gpu:/work", environment: "gpu" } },
+  });
+  await h.runToolBefore("write", { path: "local.txt", content: "ok" });
+});
+
+test("/sandbox-allow reports persistence failure when sandbox.json is malformed", async (t) => {
+  const { projectDir } = setupTempEnv(t);
+  const brokenConfig = join(projectDir, ".opencode", "sandbox.json");
+  writeFileSync(brokenConfig, "{ broken json");
+
+  const h = createHarness(projectDir);
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  await h.registeredCommands.get("sandbox-allow")!.execute({
+    sessionID: "ses_1",
+    prompt: { text: "domain api.broken.dev project" },
+    delivery: "steer",
+  });
+
+  const msg = h.syntheticMessages.at(-1)!.text;
+  assert.ok(msg.includes("failed to save"));
+  assert.ok(h.rpcEmits.some((e) => e.name === "notify" && e.data.variant === "warning"));
+});
+
+test("persistAlwaysTo: session omits OpenCode save patterns", async (t) => {
+  const { root, projectDir } = setupTempEnv(t);
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({ persistAlwaysTo: "session", filesystem: { allowWrite: ["."] } }),
+  );
+  const outsideFile = join(root, "session-only.txt");
+  writeFileSync(outsideFile, "hi");
+
+  const h = createHarness(projectDir, { permissionHandler: () => "always" });
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  await h.runToolBefore("read", { path: outsideFile });
+  assert.deepEqual(h.permissionRequests[0].save, []);
+});
+
+test("disabling sandbox aborts pending queued prompts without calling permission.assert", async (t) => {
+  const { root, projectDir } = setupTempEnv(t);
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({ filesystem: { allowWrite: ["."] } }),
+  );
+  const fileA = join(root, "a.txt");
+  const fileB = join(root, "b.txt");
+  writeFileSync(fileA, "a");
+  writeFileSync(fileB, "b");
+
+  let releaseFirst!: () => void;
+  const firstEntered = new Promise<void>((r) => {
+    // Resolved inside permissionHandler for first request.
+    setTimeout(r, 0);
+  });
+  let callCount = 0;
+  const h = createHarness(projectDir, {
+    permissionHandler: async () => {
+      callCount++;
+      if (callCount === 1) {
+        await new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+      }
+      return "once" as const;
+    },
+  });
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  const p1 = h.runToolBefore("read", { path: fileA }, "call_a");
+  const p1Rejection = assert.rejects(() => p1, /cancelled/);
+  await firstEntered;
+  await new Promise((r) => setTimeout(r, 5));
+  const p2 = h.runToolBefore("read", { path: fileB }, "call_b");
+  const p2Rejection = assert.rejects(() => p2, /cancelled/);
+
+  await h.registeredCommands.get("sandbox-disable")!.execute({
+    sessionID: "ses_1",
+    prompt: { text: "" },
+    delivery: "steer",
+  });
+  releaseFirst();
+
+  await Promise.all([p1Rejection, p2Rejection]);
+  assert.equal(h.permissionRequests.length, 1);
+});
+
+test("user shell invocations block explicitly deniedDomains", async (t) => {
+  const { projectDir } = setupTempEnv(t);
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({ network: { deniedDomains: ["blocked.example"] } }),
+  );
+
+  const h = createHarness(projectDir);
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  await assert.rejects(
+    () => h.runShellBefore("curl https://blocked.example/secret"),
+    /deniedDomains/,
+  );
+});
+
+test("commands handle disabled startup, /sandbox-on, and invalid /sandbox-allow usage", async (t) => {
+  const { projectDir } = setupTempEnv(t);
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({
+      enabled: false,
+      network: { allowedDomains: ["*"] },
+      filesystem: { denyWrite: ["**/*.secret"], allowWrite: ["."] },
+    }),
+  );
+
+  const h = createHarness(projectDir);
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  // Already disabled -> /sandbox-disable warns.
+  await h.registeredCommands.get("sandbox-disable")!.execute({
+    sessionID: "ses_1",
+    prompt: { text: "" },
+    delivery: "steer",
+  });
+  assert.ok(h.syntheticMessages.at(-1)!.text.includes("already disabled"));
+
+  // /sandbox-enable enables sandbox and emits all-domains + linux glob warnings.
+  await h.registeredCommands.get("sandbox-enable")!.execute({
+    sessionID: "ses_1",
+    prompt: { text: "" },
+    delivery: "steer",
+  });
+  assert.equal(h.syntheticMessages.at(-1)!.text, "Sandbox enabled");
+  assert.ok(h.rpcEmits.some((e) => e.name === "notify" && e.data.message.includes("all domains")));
+  assert.ok(h.rpcEmits.some((e) => e.name === "notify" && e.data.message.includes("glob path patterns")));
+
+  // /sandbox-enable when already enabled warns.
+  await h.registeredCommands.get("sandbox-enable")!.execute({
+    sessionID: "ses_1",
+    prompt: { text: "" },
+    delivery: "steer",
+  });
+  assert.ok(h.syntheticMessages.at(-1)!.text.includes("already enabled"));
+
+  // Invalid /sandbox-allow args emit usage error.
+  await h.registeredCommands.get("sandbox-allow")!.execute({
+    sessionID: "ses_1",
+    prompt: { text: "badkind" },
+    delivery: "steer",
+  });
+  assert.ok(h.syntheticMessages.at(-1)!.text.startsWith("Usage: /sandbox-allow"));
+});
+
+test("sandbox_request_access validates inputs, aborted signal, and already-allowed targets", async (t) => {
+  const { projectDir } = setupTempEnv(t);
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({
+      enableAccessRequestTool: true,
+      network: { allowedDomains: ["api.allowed.test"] },
+    }),
+  );
+
+  const h = createHarness(projectDir);
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  const tool = h.registeredTools.get("sandbox_request_access")!;
+  await assert.rejects(
+    () => tool.execute({ kind: "domain", target: " ", reason: "need it" }, { sessionID: "s1", messageID: "m1" }),
+    /must not be empty/,
+  );
+
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(
+    () =>
+      tool.execute(
+        { kind: "domain", target: "example.com", reason: "need it" },
+        { sessionID: "s1", messageID: "m1", signal: ac.signal },
+      ),
+    /cancelled/,
+  );
+
+  const already = await tool.execute(
+    { kind: "domain", target: "api.allowed.test", reason: "already allowed" },
+    { sessionID: "s1", messageID: "m1" },
+  );
+  assert.ok(already.content.includes("Access already allowed"));
+});
+
+test("parallel once-domain shell calls refcount domains and foreign-directory events are ignored", async (t) => {
+  const { projectDir } = setupTempEnv(t);
+  const h = createHarness(projectDir, { permissionHandler: () => "once" });
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  // Events for a different directory must be ignored.
+  h.emitEvent({
+    type: "permission.replied",
+    location: { directory: "/some-other-project" },
+    data: { requestID: "perm_other", reply: "always" },
+  });
+
+  await h.runToolBefore("bash", { command: "curl https://parallel.test/1" }, "c1");
+  assert.ok(h.state.configs.at(-1).network.allowedDomains.includes("parallel.test"));
+  await h.runToolAfter("bash", { command: "curl https://parallel.test/1" }, "completed", { id: "c1" });
+  assert.ok(!h.state.configs.at(-1).network.allowedDomains.includes("parallel.test"));
+});
+
+test("concurrent enableSandbox and disableSandbox during slow initialize aborts cleanly", async (t) => {
+  const { projectDir } = setupTempEnv(t);
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({ enabled: false }),
+  );
+
+  let releaseInit!: () => void;
+  let resetCalls = 0;
+  const h = createHarness(projectDir, {
+    createManager: (() => ({
+      initialize: () =>
+        new Promise<void>((resolve) => {
+          releaseInit = resolve;
+        }),
+      updateConfig: () => {},
+      wrapWithSandbox: async (cmd: string) => cmd,
+      cleanupAfterCommand: () => {},
+      reset: async () => {
+        resetCalls++;
+        throw new Error("ignore reset failure");
+      },
+      getSocksProxyPort: () => undefined,
+    })) as any,
+  });
+
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  const pEnable1 = h.rpcHandlers.get("toggle")!();
+  const pEnable2 = h.rpcHandlers.get("toggle")!();
+  await new Promise((r) => setTimeout(r, 5));
+
+  const pDisable = h.registeredCommands.get("sandbox-disable")!.execute({
+    sessionID: "ses_1",
+    prompt: { text: "" },
+    delivery: "steer",
+  });
+  releaseInit();
+
+  const [res1, res2] = await Promise.all([pEnable1, pEnable2, pDisable]);
+  assert.equal((res1 as { enabled: boolean }).enabled, false);
+  assert.equal((res2 as { enabled: boolean }).enabled, false);
+  assert.ok(resetCalls >= 1);
+});
