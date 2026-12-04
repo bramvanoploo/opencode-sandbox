@@ -12,6 +12,7 @@ function loadGuiPlugin() {
   const TitlebarItemToken = { kind: "registry", id: "titlebar.item" };
   const CommandToken = { kind: "registry", id: "command" };
   const SettingsPageToken = { kind: "registry", id: "settings.page" };
+  const StyleToken = { kind: "registry", id: "style" };
 
   Module._load = function patchedLoad(request: string, parent: unknown, isMain: boolean) {
     if (request === "@opencode/plugin/gui") {
@@ -19,6 +20,7 @@ function loadGuiPlugin() {
         Command: CommandToken,
         ComposerPill: ComposerPillToken,
         SettingsPage: SettingsPageToken,
+        Style: StyleToken,
         TitlebarItem: TitlebarItemToken,
         Plugin: { define: (def: unknown) => def },
       };
@@ -42,19 +44,34 @@ function loadGuiPlugin() {
         createEffect(fn: () => void) {
           fn();
         },
+        For(props: { each?: unknown[]; children: (item: unknown) => unknown }) {
+          return (props.each ?? []).map(props.children);
+        },
       };
     }
     if (request === "solid-js/web") {
+      const createMockNode = (): any => {
+        const node: Record<string, any> = { style: {}, setAttribute: () => {} };
+        Object.defineProperty(node, "firstChild", { get: () => createMockNode() });
+        Object.defineProperty(node, "nextSibling", { get: () => createMockNode() });
+        return node;
+      };
       return {
-        template: () => () => ({}),
+        template: () => () => createMockNode(),
         insert: () => {},
         createComponent: (comp: unknown, props: Record<string, any>) => {
           renderedComponents.push({ comp, props });
+          if (props && typeof props === "object" && "children" in props) {
+            void props.children;
+          }
+          if (typeof comp === "function") {
+            comp(props);
+          }
           return { comp, props };
         },
         memo: (fn: () => unknown) => fn(),
         setAttribute: () => {},
-        effect: (fn: () => void) => fn(),
+        effect: (fn: (prev: any) => any, init?: any) => fn(init ?? {}),
         style: () => {},
         setProperty: () => {},
       };
@@ -89,7 +106,7 @@ function createGuiHarness(
   let enabled = opts.initialEnabled ?? true;
   let readOnly = false;
   let sessionGrantCount = opts.initialSessionGrants ?? 0;
-  let persistAlwaysTo: "project" | "global" | "session" = "project";
+  let persistAlwaysTo: "project" | "global" | "session" = "session";
   let sandboxUserShell = true;
   let statusCalls = 0;
   let closedDialogs = 0;
@@ -104,6 +121,10 @@ function createGuiHarness(
   const session = opts.directory ? { directory: opts.directory } : undefined;
   const ctx = {
     id: "opencode-sandbox",
+    icons: {
+      lockClosed: "plugin:lockClosed",
+      lockOpen: "plugin:lockOpen",
+    },
     signal: new AbortController().signal,
     appearance: { font: () => "monospace" },
     sessions: {
@@ -144,6 +165,7 @@ function createGuiHarness(
       SettingsRow: (props: any) => props,
       Switch: (props: any) => props,
       Select: (props: any) => props,
+      TextInput: (props: any) => props,
     },
     add: (registry: unknown, item: unknown) => {
       const list = additions.get(registry) ?? [];
@@ -156,6 +178,29 @@ function createGuiHarness(
         status: async () => {
           statusCalls++;
           if (opts.throwOnStatus) throw new Error("status unreachable");
+          const snapshot = {
+            enabled,
+            sandboxUserShell,
+            enableAccessRequestTool: false,
+            loadProjectConfig: true,
+            persistAlwaysTo,
+            networkDisabled: false,
+            allowLocalBinding: false,
+            allowAllUnixSockets: false,
+            allowSSHAgentSocket: false,
+            sshProxy: true,
+            filesystemDisabled: false,
+            denyMandatoryCwdFiles: true,
+            allowedDomains: ["github.com"],
+            deniedDomains: [],
+            allowedPorts: [],
+            allowUnixSockets: [],
+            allowRead: ["."],
+            denyRead: [],
+            allowWrite: ["."],
+            denyWrite: [".env"],
+            ignoreViolations: [],
+          };
           return {
             enabled,
             initialized: enabled,
@@ -176,15 +221,8 @@ function createGuiHarness(
                 detail: "denyWrite",
               },
             ],
-            settings: {
-              enabled,
-              sandboxUserShell,
-              persistAlwaysTo,
-              allowedDomains: ["github.com"],
-              allowRead: ["."],
-              allowWrite: ["."],
-              denyWrite: [".env"],
-            },
+            settings: snapshot,
+            globalSettings: snapshot,
           };
         },
         toggle: async () => {
@@ -289,12 +327,6 @@ test("gui plugin registers ComposerPill, TitlebarItem, SettingsPage, Commands, a
   pillBefore.rows.find((r: any) => r.id === "open-global").run();
   assert.equal(h.openedLinks.length, 2);
 
-  // SettingsPage renders switches & select.
-  const settingsPage = h.getSettingsPage();
-  assert.equal(settingsPage.id, "opencode-sandbox");
-  const settingsNode = settingsPage.render();
-  assert.ok(settingsNode);
-
   // Toggle via Command -> updates pill + titlebar without emitting a duplicate toast.
   const commands = h.getCommands();
   const toggleCmd = commands.find((c) => c.id === "toggle");
@@ -304,11 +336,11 @@ test("gui plugin registers ComposerPill, TitlebarItem, SettingsPage, Commands, a
   await new Promise((r) => setTimeout(r, 5));
 
   const pillAfter = h.getComposerPill();
-  assert.equal(pillAfter.icon, "warning");
-  assert.equal(pillAfter.tone, "warning");
+  assert.equal(pillAfter.icon, "plugin:lockOpen");
+  assert.equal(pillAfter.tone, "danger");
   assert.equal(pillAfter.label, "Sandbox off");
   assert.equal(pillAfter.rows.find((r: any) => r.id === "status").detail, "Disabled");
-  assert.equal(h.getTitlebarItem().pressed, false);
+  assert.equal(h.getTitlebarItem().icon, "plugin:lockOpen");
   assert.equal(h.toasts.length, 0);
 
   // Open status dialog via Command and exercise Refresh, Enable, and Close buttons.
@@ -326,9 +358,41 @@ test("gui plugin registers ComposerPill, TitlebarItem, SettingsPage, Commands, a
   assert.equal(h.getStatusCalls(), prevStatusCalls + 2);
   buttons[2]!.props.onClick();
   await new Promise((r) => setTimeout(r, 5));
-  assert.equal(h.getTitlebarItem().pressed, true);
+  assert.equal(h.getTitlebarItem().icon, "plugin:lockClosed");
   buttons[3]!.props.onClick();
   assert.equal(h.getClosedDialogs(), 1);
+
+  // SettingsPage renders switches, select, and PolicyListEditor (including port validation).
+  const settingsPage = h.getSettingsPage();
+  assert.equal(settingsPage.id, "opencode-sandbox");
+  const settingsNode = settingsPage.render();
+  assert.ok(settingsNode);
+
+  const netSwitch = h.renderedComponents.find(
+    (c) => c.props?.label === "Enable network sandbox",
+  );
+  assert.ok(netSwitch);
+  assert.equal(netSwitch.props.checked, true);
+  netSwitch.props.onChange(false);
+  await new Promise((r) => setTimeout(r, 5));
+
+  const fsSwitch = h.renderedComponents.find(
+    (c) => c.props?.label === "Enable filesystem sandbox",
+  );
+  assert.ok(fsSwitch);
+  assert.equal(fsSwitch.props.checked, true);
+  fsSwitch.props.onChange(false);
+  await new Promise((r) => setTimeout(r, 5));
+
+  const portInput = h.renderedComponents.find(
+    (c) => c.props?.label === "Add Allowed ports",
+  );
+  assert.ok(portInput);
+  portInput.props.onInput("99999");
+  portInput.props.onSubmit("99999");
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(h.toasts.at(-1).variant, "error");
+  assert.ok(h.toasts.at(-1).description.includes("Invalid port"));
 
   cleanup();
   assert.equal(h.isUnsubscribed(), true);

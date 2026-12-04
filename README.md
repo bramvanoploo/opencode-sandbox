@@ -6,7 +6,7 @@ OS-level sandboxing plugin for [OpenCode](https://opencode.ai/) (v2 plugin API).
 
 Sandboxes OpenCode like this:
 - **File tools (`read`, `write`, `edit`, `patch`, `glob`, `grep`, `list`, `cd`)**: direct control using allow/deny lists with native OpenCode permission prompts (`once` / `always` / `reject`).
-- **Shell (`shell` / `bash` and user shell)**: uses [`@carderne/sandbox-runtime`](https://www.npmjs.com/package/@carderne/sandbox-runtime) (`bubblewrap` on Linux, `sandbox-exec` on macOS) to restrict network and filesystem access at the OS level.
+- **Shell (`shell` / `bash` and user shell)**: uses [`@carderne/sandbox-runtime`](https://www.npmjs.com/package/@carderne/sandbox-runtime) (`bubblewrap` on Linux, `sandbox-exec` on macOS) to restrict network domains/ports and filesystem access at the OS level.
 
 ## Prerequisites
 

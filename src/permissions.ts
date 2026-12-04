@@ -189,6 +189,10 @@ export class PermissionCoordinator {
     return [...this.auditEntries];
   }
 
+  recordDeniedNetwork(target: string, detail: string): void {
+    this.recordAudit("domain", target, "denied", detail);
+  }
+
   getSessionGrantCount(): number {
     return (
       this.allowances.domains.length +
@@ -421,7 +425,7 @@ export class PermissionCoordinator {
         ]);
 
         if (reply === "always") {
-          const scope = latestConfig.persistAlwaysTo ?? "project";
+          const scope = latestConfig.persistAlwaysTo ?? "session";
           await this.grantAllowance(kind, target, scope, latestConfig);
           this.recordAudit(kind, target, "always", scope);
           result = "always";
@@ -612,7 +616,7 @@ export class PermissionCoordinator {
       };
     }
 
-    const scopeLabel = outcome === "always" ? (config.persistAlwaysTo ?? "project") : "session";
+    const scopeLabel = outcome === "always" ? (config.persistAlwaysTo ?? "session") : "session";
     return {
       content:
         `Access approved: ${input.kind} ${JSON.stringify(target)}.\n` +

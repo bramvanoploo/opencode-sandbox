@@ -7,7 +7,7 @@ When a tool attempts a read, write, or network domain access:
 - **Allow-listed targets** (`allowRead`, `allowWrite`, `allowedDomains`) proceed without prompting.
 - **Unlisted targets** trigger OpenCode's native permission prompt (`sandbox_read`, `sandbox_write`, `sandbox_domain`):
   - **Allow once**: permits the current operation (for shell domains, temporarily permits the domain for that command).
-  - **Allow always**: approves and persists the rule both in OpenCode's permission store and in `sandbox.json` (controlled by `persistAlwaysTo`, default `"project"`) so OS-level shell sandboxing stays in sync.
+  - **Allow always**: approves and persists the rule both in OpenCode's permission store and in `sandbox.json` when `persistAlwaysTo` is `"global"` or `"project"` (default `"session"` keeps approvals in memory for the current session only).
   - **Reject**: blocks the tool call.
 
 ## Audit Log

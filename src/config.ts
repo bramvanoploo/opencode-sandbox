@@ -3,7 +3,9 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
 import type { SandboxRuntimeConfig } from "@carderne/sandbox-runtime";
+import { parseAllowedPorts } from "./rpc.js";
 
+export { parseAllowedPorts };
 export type PersistScope = "project" | "global" | "session";
 
 export type SandboxConfig = Omit<SandboxRuntimeConfig, "network" | "filesystem"> & {
@@ -42,6 +44,11 @@ export type SandboxConfig = Omit<SandboxRuntimeConfig, "network" | "filesystem">
      * Disabled by default.
      */
     allowSSHAgentSocket?: boolean;
+    /**
+     * Restrict outbound proxy connections to these destination TCP ports (1-65535).
+     * When omitted or empty, all ports are allowed.
+     */
+    allowedPorts?: number[];
   };
 };
 
@@ -58,7 +65,7 @@ export const DEFAULT_CONFIG: SandboxConfig = {
   sandboxUserShell: true,
   enableAccessRequestTool: false,
   loadProjectConfig: true,
-  persistAlwaysTo: "project",
+  persistAlwaysTo: "session",
   network: {
     allowUnauthenticatedSocksProxy: process.platform === "darwin",
     sshProxy: true,
@@ -119,6 +126,15 @@ function stringArray(value: unknown): string[] | undefined {
   return value;
 }
 
+function mergeConfiguredPorts(
+  fallback: number[] | undefined,
+  ...layers: unknown[]
+): number[] | undefined {
+  const configured = layers.map(parseAllowedPorts).filter((v): v is number[] => v !== undefined);
+  if (configured.length === 0) return fallback;
+  return [...new Set(configured.flat())];
+}
+
 function mergeConfiguredArray(
   fallback: string[] | undefined,
   ...layers: unknown[]
@@ -177,6 +193,12 @@ export function mergeConfigLayers(
         defaults.network as Record<string, unknown>,
         [pluginOptions.network, globalConfig.network, projectConfig.network],
         new Set(["allowedDomains", "deniedDomains"]),
+      ),
+      allowedPorts: mergeConfiguredPorts(
+        defaults.network?.allowedPorts,
+        pluginOptions.network?.allowedPorts,
+        globalConfig.network?.allowedPorts,
+        projectConfig.network?.allowedPorts,
       ),
     } as NetworkConfig,
     filesystem: {
@@ -245,6 +267,10 @@ function readJsonConfig(configPath: string, warn: boolean): SandboxConfigFile {
     if (warn) console.error(`[opencode-sandbox] Warning: Could not parse ${configPath}: ${error}`);
     return {};
   }
+}
+
+export function readConfigLayer(configPath: string): SandboxConfigFile {
+  return readJsonConfig(configPath, false);
 }
 
 /**
@@ -350,14 +376,90 @@ export function addWritePathToConfig(configPath: string, pathToAdd: string): voi
   appendConfigRule(configPath, "filesystem", "allowWrite", pathToAdd);
 }
 
+export interface ConfigSettingsPatch {
+  enabled?: boolean;
+  sandboxUserShell?: boolean;
+  enableAccessRequestTool?: boolean;
+  loadProjectConfig?: boolean;
+  persistAlwaysTo?: PersistScope;
+  networkDisabled?: boolean;
+  allowLocalBinding?: boolean;
+  allowAllUnixSockets?: boolean;
+  allowSSHAgentSocket?: boolean;
+  sshProxy?: boolean;
+  filesystemDisabled?: boolean;
+  denyMandatoryCwdFiles?: boolean;
+  allowedDomains?: string[];
+  deniedDomains?: string[];
+  allowedPorts?: number[];
+  allowUnixSockets?: string[];
+  allowRead?: string[];
+  denyRead?: string[];
+  allowWrite?: string[];
+  denyWrite?: string[];
+  ignoreViolations?: Record<string, string[]>;
+}
+
 export function updateConfigSettings(
   configPath: string,
-  patch: Partial<Pick<SandboxConfigFile, "enabled" | "sandboxUserShell" | "persistAlwaysTo">>,
+  patch: ConfigSettingsPatch,
 ): void {
   const config = readConfigForWrite(configPath);
   const next: SandboxConfigFile = { ...config };
   if (patch.enabled !== undefined) next.enabled = patch.enabled;
   if (patch.sandboxUserShell !== undefined) next.sandboxUserShell = patch.sandboxUserShell;
+  if (patch.enableAccessRequestTool !== undefined) {
+    next.enableAccessRequestTool = patch.enableAccessRequestTool;
+  }
+  if (patch.loadProjectConfig !== undefined) next.loadProjectConfig = patch.loadProjectConfig;
   if (patch.persistAlwaysTo !== undefined) next.persistAlwaysTo = patch.persistAlwaysTo;
+  if (patch.ignoreViolations !== undefined) next.ignoreViolations = patch.ignoreViolations;
+
+  const hasNetworkPatch =
+    patch.networkDisabled !== undefined ||
+    patch.allowLocalBinding !== undefined ||
+    patch.allowAllUnixSockets !== undefined ||
+    patch.allowSSHAgentSocket !== undefined ||
+    patch.sshProxy !== undefined ||
+    patch.allowedDomains !== undefined ||
+    patch.deniedDomains !== undefined ||
+    patch.allowedPorts !== undefined ||
+    patch.allowUnixSockets !== undefined;
+
+  if (hasNetworkPatch) {
+    const net = isPlainObject(config.network) ? { ...config.network } : {};
+    if (patch.networkDisabled !== undefined) net.disabled = patch.networkDisabled;
+    if (patch.allowLocalBinding !== undefined) net.allowLocalBinding = patch.allowLocalBinding;
+    if (patch.allowAllUnixSockets !== undefined) net.allowAllUnixSockets = patch.allowAllUnixSockets;
+    if (patch.allowSSHAgentSocket !== undefined) net.allowSSHAgentSocket = patch.allowSSHAgentSocket;
+    if (patch.sshProxy !== undefined) net.sshProxy = patch.sshProxy;
+    if (patch.allowedDomains !== undefined) net.allowedDomains = patch.allowedDomains;
+    if (patch.deniedDomains !== undefined) net.deniedDomains = patch.deniedDomains;
+    if (patch.allowedPorts !== undefined) net.allowedPorts = patch.allowedPorts;
+    if (patch.allowUnixSockets !== undefined) net.allowUnixSockets = patch.allowUnixSockets;
+    next.network = net as SandboxConfigFile["network"];
+  }
+
+  const hasFilesystemPatch =
+    patch.filesystemDisabled !== undefined ||
+    patch.denyMandatoryCwdFiles !== undefined ||
+    patch.allowRead !== undefined ||
+    patch.denyRead !== undefined ||
+    patch.allowWrite !== undefined ||
+    patch.denyWrite !== undefined;
+
+  if (hasFilesystemPatch) {
+    const fs = isPlainObject(config.filesystem) ? { ...config.filesystem } : {};
+    if (patch.filesystemDisabled !== undefined) fs.disabled = patch.filesystemDisabled;
+    if (patch.denyMandatoryCwdFiles !== undefined) {
+      fs.denyMandatoryCwdFiles = patch.denyMandatoryCwdFiles;
+    }
+    if (patch.allowRead !== undefined) fs.allowRead = patch.allowRead;
+    if (patch.denyRead !== undefined) fs.denyRead = patch.denyRead;
+    if (patch.allowWrite !== undefined) fs.allowWrite = patch.allowWrite;
+    if (patch.denyWrite !== undefined) fs.denyWrite = patch.denyWrite;
+    next.filesystem = fs as SandboxConfigFile["filesystem"];
+  }
+
   writeConfigFile(configPath, next);
 }

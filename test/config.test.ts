@@ -21,7 +21,7 @@ test("omitted settings use their defaults", () => {
   assert.equal(merged.enabled, true);
   assert.equal(merged.sandboxUserShell, true);
   assert.equal(merged.loadProjectConfig, true);
-  assert.equal(merged.persistAlwaysTo, "project");
+  assert.equal(merged.persistAlwaysTo, "session");
   assert.equal(merged.network?.allowSSHAgentSocket, undefined);
 });
 
@@ -251,4 +251,20 @@ test("permission writers recover from non-object sections and clean up temp file
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("mergeConfigLayers merges valid allowedPorts and ignores malformed ports", () => {
+  const merged = mergeConfigLayers(
+    DEFAULT_CONFIG,
+    { network: { allowedPorts: [443, 80] } },
+    { network: { allowedPorts: [3000, 443] } },
+  );
+  assert.deepEqual(merged.network?.allowedPorts, [443, 80, 3000]);
+
+  const invalid = mergeConfigLayers(
+    DEFAULT_CONFIG,
+    { network: { allowedPorts: [70000] } },
+    { network: { allowedPorts: [0] } },
+  );
+  assert.equal(invalid.network?.allowedPorts, undefined);
 });

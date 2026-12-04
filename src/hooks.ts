@@ -228,7 +228,7 @@ export function registerCommands(ctx: PluginContext, rt: SandboxHooksRuntime) {
         const config = rt.getConfig();
         const sessionCwd = rt.getSessionCwd(sessionID);
         const target = kind === "domain" ? targetArg : canonicalizePath(targetArg, sessionCwd);
-        const resolvedScope = scope ?? config.persistAlwaysTo ?? "project";
+        const resolvedScope = scope ?? config.persistAlwaysTo ?? "session";
         const grant = await rt.permissions.grantAllowance(kind, target, resolvedScope, config);
         if (!grant.persisted && grant.error) {
           const msg = `Added ${target} to ${grant.configKey} for this session, but failed to save to ${resolvedScope} config: ${grant.error}`;

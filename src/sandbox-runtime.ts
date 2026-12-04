@@ -1,4 +1,8 @@
-import type { ISandboxManager, SandboxRuntimeConfig } from "@carderne/sandbox-runtime";
+import type {
+  ISandboxManager,
+  SandboxAskCallback,
+  SandboxRuntimeConfig,
+} from "@carderne/sandbox-runtime";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
@@ -112,15 +116,21 @@ export function buildRuntimeConfig({
   const {
     disabled: networkDisabled,
     allowedDomains: _allowedDomains,
+    allowedPorts,
     allowSSHAgentSocket: _allowSSHAgentSocket,
     sshProxy: _sshProxy,
     ...networkConfig
   } = config.network ?? {};
 
+  // When allowedPorts is configured, delegate domain+port filtering to sandboxAskCallback
+  // by leaving runtime allowedDomains empty (deniedDomains still blocks first).
+  const enforcePorts = !networkDisabled && (allowedPorts?.length ?? 0) > 0;
+
   return {
     network: {
       ...networkConfig,
-      ...(networkDisabled ? {} : { allowedDomains: effective.domains }),
+      ...(enforcePorts ? { strictAllowlist: false } : {}),
+      ...(networkDisabled ? {} : { allowedDomains: enforcePorts ? [] : effective.domains }),
       deniedDomains: config.network?.deniedDomains ?? [],
       allowUnixSockets: resolveUnixSockets(config),
     } as SandboxRuntimeConfig["network"],
@@ -151,8 +161,9 @@ export function buildRuntimeConfig({
 export async function initializeSandbox(
   manager: ISandboxManager,
   options: RuntimeBuildOptions,
+  askCallback?: SandboxAskCallback,
 ): Promise<void> {
-  await manager.initialize(buildRuntimeConfig(options));
+  await manager.initialize(buildRuntimeConfig(options), askCallback);
 }
 
 export function updateSandboxConfig(

@@ -7,11 +7,25 @@ export type { AuditEntry, PersistScope };
 export interface SandboxSettingsSnapshot {
   enabled: boolean;
   sandboxUserShell: boolean;
+  enableAccessRequestTool: boolean;
+  loadProjectConfig: boolean;
   persistAlwaysTo: PersistScope;
+  networkDisabled: boolean;
+  allowLocalBinding: boolean;
+  allowAllUnixSockets: boolean;
+  allowSSHAgentSocket: boolean;
+  sshProxy: boolean;
+  filesystemDisabled: boolean;
+  denyMandatoryCwdFiles: boolean;
   allowedDomains: string[];
+  deniedDomains: string[];
+  allowedPorts: number[];
+  allowUnixSockets: string[];
   allowRead: string[];
+  denyRead: string[];
   allowWrite: string[];
   denyWrite: string[];
+  ignoreViolations: string[];
 }
 
 export interface SandboxStatusPayload {
@@ -27,7 +41,59 @@ export interface SandboxStatusPayload {
   details: string;
   auditLog: AuditEntry[];
   settings: SandboxSettingsSnapshot;
+  globalSettings: SandboxSettingsSnapshot;
 }
+
+const SETTINGS_SNAPSHOT_SCHEMA = {
+  type: "object",
+  properties: {
+    enabled: { type: "boolean" },
+    sandboxUserShell: { type: "boolean" },
+    enableAccessRequestTool: { type: "boolean" },
+    loadProjectConfig: { type: "boolean" },
+    persistAlwaysTo: { type: "string", enum: ["project", "global", "session"] },
+    networkDisabled: { type: "boolean" },
+    allowLocalBinding: { type: "boolean" },
+    allowAllUnixSockets: { type: "boolean" },
+    allowSSHAgentSocket: { type: "boolean" },
+    sshProxy: { type: "boolean" },
+    filesystemDisabled: { type: "boolean" },
+    denyMandatoryCwdFiles: { type: "boolean" },
+    allowedDomains: { type: "array", items: { type: "string" } },
+    deniedDomains: { type: "array", items: { type: "string" } },
+    allowedPorts: { type: "array", items: { type: "number" } },
+    allowUnixSockets: { type: "array", items: { type: "string" } },
+    allowRead: { type: "array", items: { type: "string" } },
+    denyRead: { type: "array", items: { type: "string" } },
+    allowWrite: { type: "array", items: { type: "string" } },
+    denyWrite: { type: "array", items: { type: "string" } },
+    ignoreViolations: { type: "array", items: { type: "string" } },
+  },
+  required: [
+    "enabled",
+    "sandboxUserShell",
+    "enableAccessRequestTool",
+    "loadProjectConfig",
+    "persistAlwaysTo",
+    "networkDisabled",
+    "allowLocalBinding",
+    "allowAllUnixSockets",
+    "allowSSHAgentSocket",
+    "sshProxy",
+    "filesystemDisabled",
+    "denyMandatoryCwdFiles",
+    "allowedDomains",
+    "deniedDomains",
+    "allowedPorts",
+    "allowUnixSockets",
+    "allowRead",
+    "denyRead",
+    "allowWrite",
+    "denyWrite",
+    "ignoreViolations",
+  ],
+  additionalProperties: false,
+} as const;
 
 export const SandboxRpc = Rpc.define({
   id: "sandbox",
@@ -62,28 +128,8 @@ export const SandboxRpc = Rpc.define({
               additionalProperties: false,
             },
           },
-          settings: {
-            type: "object",
-            properties: {
-              enabled: { type: "boolean" },
-              sandboxUserShell: { type: "boolean" },
-              persistAlwaysTo: { type: "string", enum: ["project", "global", "session"] },
-              allowedDomains: { type: "array", items: { type: "string" } },
-              allowRead: { type: "array", items: { type: "string" } },
-              allowWrite: { type: "array", items: { type: "string" } },
-              denyWrite: { type: "array", items: { type: "string" } },
-            },
-            required: [
-              "enabled",
-              "sandboxUserShell",
-              "persistAlwaysTo",
-              "allowedDomains",
-              "allowRead",
-              "allowWrite",
-              "denyWrite",
-            ],
-            additionalProperties: false,
-          },
+          settings: SETTINGS_SNAPSHOT_SCHEMA,
+          globalSettings: SETTINGS_SNAPSHOT_SCHEMA,
         },
         required: [
           "enabled",
@@ -98,6 +144,7 @@ export const SandboxRpc = Rpc.define({
           "details",
           "auditLog",
           "settings",
+          "globalSettings",
         ],
         additionalProperties: false,
       },
@@ -147,9 +194,7 @@ export const SandboxRpc = Rpc.define({
         type: "object",
         properties: {
           scope: { type: "string", enum: ["project", "global"] },
-          enabled: { type: "boolean" },
-          sandboxUserShell: { type: "boolean" },
-          persistAlwaysTo: { type: "string", enum: ["project", "global", "session"] },
+          ...SETTINGS_SNAPSHOT_SCHEMA.properties,
         },
         additionalProperties: false,
       },
@@ -186,6 +231,24 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 
 export function formatRpcError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+// Fail-closed: return undefined if any element is invalid so malformed arrays
+// are ignored as a layer and rejected by updateSettings instead of becoming [].
+export function parseAllowedPorts(value: unknown): number[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const ports: number[] = [];
+  for (const item of value) {
+    const num =
+      typeof item === "number"
+        ? item
+        : typeof item === "string" && item.trim()
+          ? Number(item)
+          : NaN;
+    if (!Number.isInteger(num) || num < 1 || num > 65535) return undefined;
+    if (!ports.includes(num)) ports.push(num);
+  }
+  return ports;
 }
 
 export interface NotifyPayload {

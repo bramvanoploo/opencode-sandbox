@@ -3,19 +3,46 @@ import {
   ComposerPill,
   Plugin,
   SettingsPage,
+  Style,
   TitlebarItem,
   type IconName,
 } from "@opencode/plugin/gui";
-import { createEffect, createSignal } from "solid-js";
+import { createEffect, createSignal, For } from "solid-js";
 import {
   extractNotifyPayload,
   formatRpcError,
   isRecord,
+  parseAllowedPorts,
   SandboxRpc,
   type AuditEntry,
   type PersistScope,
+  type SandboxSettingsSnapshot,
   type SandboxStatusPayload,
 } from "./rpc.js";
+
+const DEFAULT_SETTINGS_SNAPSHOT: SandboxSettingsSnapshot = {
+  enabled: true,
+  sandboxUserShell: true,
+  enableAccessRequestTool: false,
+  loadProjectConfig: true,
+  persistAlwaysTo: "session",
+  networkDisabled: false,
+  allowLocalBinding: false,
+  allowAllUnixSockets: false,
+  allowSSHAgentSocket: false,
+  sshProxy: true,
+  filesystemDisabled: false,
+  denyMandatoryCwdFiles: true,
+  allowedDomains: [],
+  deniedDomains: [],
+  allowedPorts: [],
+  allowUnixSockets: [],
+  allowRead: [],
+  denyRead: [],
+  allowWrite: [],
+  denyWrite: [],
+  ignoreViolations: [],
+};
 
 const DEFAULT_STATUS: SandboxStatusPayload = {
   enabled: false,
@@ -29,15 +56,8 @@ const DEFAULT_STATUS: SandboxStatusPayload = {
   summary: "Checking sandbox status...",
   details: "",
   auditLog: [],
-  settings: {
-    enabled: true,
-    sandboxUserShell: true,
-    persistAlwaysTo: "project",
-    allowedDomains: [],
-    allowRead: [],
-    allowWrite: [],
-    denyWrite: [],
-  },
+  settings: DEFAULT_SETTINGS_SNAPSHOT,
+  globalSettings: DEFAULT_SETTINGS_SNAPSHOT,
 };
 
 function asToastVariant(value: unknown): "default" | "success" | "error" {
@@ -75,6 +95,11 @@ function stringList(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 }
 
+function numberList(value: unknown): number[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is number => typeof item === "number" && Number.isInteger(item));
+}
+
 function parseAuditLog(value: unknown): AuditEntry[] {
   if (!Array.isArray(value)) return [];
   return value.filter(isRecord).map((entry) => ({
@@ -92,12 +117,40 @@ function parseAuditLog(value: unknown): AuditEntry[] {
   }));
 }
 
+function parseSettingsSnapshot(rawSettings: Record<string, unknown>) {
+  const persistAlwaysTo: PersistScope =
+    rawSettings.persistAlwaysTo === "project" || rawSettings.persistAlwaysTo === "global"
+      ? rawSettings.persistAlwaysTo
+      : "session";
+
+  return {
+    enabled: rawSettings.enabled !== false,
+    sandboxUserShell: rawSettings.sandboxUserShell !== false,
+    enableAccessRequestTool: rawSettings.enableAccessRequestTool === true,
+    loadProjectConfig: rawSettings.loadProjectConfig !== false,
+    persistAlwaysTo,
+    networkDisabled: rawSettings.networkDisabled === true,
+    allowLocalBinding: rawSettings.allowLocalBinding === true,
+    allowAllUnixSockets: rawSettings.allowAllUnixSockets === true,
+    allowSSHAgentSocket: rawSettings.allowSSHAgentSocket === true,
+    sshProxy: rawSettings.sshProxy !== false,
+    filesystemDisabled: rawSettings.filesystemDisabled === true,
+    denyMandatoryCwdFiles: rawSettings.denyMandatoryCwdFiles !== false,
+    allowedDomains: stringList(rawSettings.allowedDomains),
+    deniedDomains: stringList(rawSettings.deniedDomains),
+    allowedPorts: numberList(rawSettings.allowedPorts),
+    allowUnixSockets: stringList(rawSettings.allowUnixSockets),
+    allowRead: stringList(rawSettings.allowRead),
+    denyRead: stringList(rawSettings.denyRead),
+    allowWrite: stringList(rawSettings.allowWrite),
+    denyWrite: stringList(rawSettings.denyWrite),
+    ignoreViolations: stringList(rawSettings.ignoreViolations),
+  };
+}
+
 function parseStatusResponse(raw: Record<string, unknown>): SandboxStatusPayload {
   const rawSettings = isRecord(raw.settings) ? raw.settings : {};
-  const persistAlwaysTo: PersistScope =
-    rawSettings.persistAlwaysTo === "global" || rawSettings.persistAlwaysTo === "session"
-      ? rawSettings.persistAlwaysTo
-      : "project";
+  const rawGlobal = isRecord(raw.globalSettings) ? raw.globalSettings : rawSettings;
 
   return {
     enabled: raw.enabled === true,
@@ -111,15 +164,8 @@ function parseStatusResponse(raw: Record<string, unknown>): SandboxStatusPayload
     summary: typeof raw.summary === "string" ? raw.summary : "",
     details: typeof raw.details === "string" ? raw.details : "",
     auditLog: parseAuditLog(raw.auditLog),
-    settings: {
-      enabled: rawSettings.enabled !== false,
-      sandboxUserShell: rawSettings.sandboxUserShell !== false,
-      persistAlwaysTo,
-      allowedDomains: stringList(rawSettings.allowedDomains),
-      allowRead: stringList(rawSettings.allowRead),
-      allowWrite: stringList(rawSettings.allowWrite),
-      denyWrite: stringList(rawSettings.denyWrite),
-    },
+    settings: parseSettingsSnapshot(rawSettings),
+    globalSettings: parseSettingsSnapshot(rawGlobal),
   };
 }
 
@@ -134,11 +180,70 @@ function formatAuditLines(entries: AuditEntry[]): string {
     .join("\n");
 }
 
+const LOCK_CLOSED_SVG =
+  '<svg id="opencode-sandbox-lock-closed" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">' +
+  '<rect x="3" y="7.5" width="10" height="6.5" rx="1.5" stroke="#22c55e" stroke-width="1.5"/>' +
+  '<path d="M5.25 7.5V5.25a2.75 2.75 0 0 1 5.5 0V7.5" stroke="#22c55e" stroke-width="1.5" stroke-linecap="round"/>' +
+  "</svg>";
+
+const LOCK_OPEN_SVG =
+  '<svg id="opencode-sandbox-lock-open" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">' +
+  '<rect x="3" y="7.5" width="10" height="6.5" rx="1.5" stroke="#ef4444" stroke-width="1.5"/>' +
+  '<path d="M5.25 7.5V5.25a2.75 2.75 0 0 1 5.3-1" stroke="#ef4444" stroke-width="1.5" stroke-linecap="round"/>' +
+  "</svg>";
+
+const TITLEBAR_PILL_CSS = `
+button:has(#opencode-sandbox-lock-closed),
+button:has(#opencode-sandbox-lock-closed) *,
+button[aria-label^="Sandbox active"],
+button[aria-label^="Sandbox active"] *,
+button[title^="Sandbox active"],
+button[title^="Sandbox active"] * {
+  color: #22c55e !important;
+}
+button:has(#opencode-sandbox-lock-closed),
+button[aria-label^="Sandbox active"],
+button[title^="Sandbox active"] {
+  background-color: rgba(34, 197, 94, 0.14) !important;
+  border-color: rgba(34, 197, 94, 0.35) !important;
+}
+button:has(#opencode-sandbox-lock-closed):hover,
+button[aria-label^="Sandbox active"]:hover,
+button[title^="Sandbox active"]:hover {
+  background-color: rgba(34, 197, 94, 0.22) !important;
+}
+button:has(#opencode-sandbox-lock-open),
+button:has(#opencode-sandbox-lock-open) *,
+button[aria-label^="Sandbox disabled"],
+button[aria-label^="Sandbox disabled"] *,
+button[title^="Sandbox disabled"],
+button[title^="Sandbox disabled"] * {
+  color: #ef4444 !important;
+}
+button:has(#opencode-sandbox-lock-open),
+button[aria-label^="Sandbox disabled"],
+button[title^="Sandbox disabled"] {
+  background-color: rgba(239, 68, 68, 0.14) !important;
+  border-color: rgba(239, 68, 68, 0.35) !important;
+}
+button:has(#opencode-sandbox-lock-open):hover,
+button[aria-label^="Sandbox disabled"]:hover,
+button[title^="Sandbox disabled"]:hover {
+  background-color: rgba(239, 68, 68, 0.22) !important;
+}
+`;
+
 export default Plugin.define({
+  icons: {
+    lockClosed: LOCK_CLOSED_SVG,
+    lockOpen: LOCK_OPEN_SVG,
+  },
   setup(ctx) {
     const [status, setStatus] = createSignal<SandboxStatusPayload>(DEFAULT_STATUS);
     const [busy, setBusy] = createSignal(false);
-    const [settingsScope, setSettingsScope] = createSignal<"project" | "global">("project");
+    const [settingsScope, setSettingsScope] = createSignal<"project" | "global">("global");
+    const activeSettings = () =>
+      settingsScope() === "global" ? status().globalSettings : status().settings;
 
     const preStyle = {
       "white-space": "pre-wrap" as const,
@@ -209,11 +314,7 @@ export default Plugin.define({
         }
       });
 
-    const updateSettings = (patch: {
-      enabled?: boolean;
-      sandboxUserShell?: boolean;
-      persistAlwaysTo?: PersistScope;
-    }) =>
+    const updateSettings = (patch: Record<string, unknown>) =>
       runAction("save sandbox settings", async () => {
         await ctx.client.rpc(SandboxRpc).updateSettings({
           scope: settingsScope(),
@@ -221,6 +322,118 @@ export default Plugin.define({
         });
         await refreshStatus();
       });
+
+    const PolicyListEditor = (props: {
+      title: string;
+      description: string;
+      placeholder: string;
+      emptyText: string;
+      items: () => string[];
+      onSave: (next: string[]) => void;
+    }) => {
+      const [draft, setDraft] = createSignal("");
+      const addItem = () => {
+        const val = draft().trim();
+        if (!val) return;
+        const current = props.items();
+        if (!current.includes(val)) {
+          props.onSave([...current, val]);
+        }
+        setDraft("");
+      };
+      return (
+        <ctx.ui.SettingsRow title={props.title} description={props.description}>
+          <div
+            style={{
+              display: "flex",
+              "flex-direction": "column",
+              gap: "6px",
+              width: "320px",
+              "max-width": "100%",
+              "box-sizing": "border-box",
+            }}
+          >
+            <div
+              style={{
+                "max-height": "116px",
+                "overflow-y": "auto",
+                display: "flex",
+                "flex-direction": "column",
+                gap: "2px",
+                padding: "6px 8px",
+                background: "rgba(128, 128, 128, 0.05)",
+                border: "1px solid var(--border-weak-base, rgba(128,128,128,0.22))",
+                "border-radius": "6px",
+                "box-sizing": "border-box",
+              }}
+            >
+              {props.items().length === 0 ? (
+                <div style={{ opacity: "0.6", "font-size": "12px", padding: "2px 0" }}>
+                  {props.emptyText}
+                </div>
+              ) : (
+                <For each={props.items()}>
+                  {(item) => (
+                    <div
+                      style={{
+                        display: "flex",
+                        "align-items": "center",
+                        "justify-content": "space-between",
+                        gap: "8px",
+                        "min-height": "24px",
+                      }}
+                    >
+                      <span
+                        style={{
+                          "font-family": ctx.appearance.font("mono"),
+                          "font-size": "12px",
+                          "word-break": "break-all",
+                          flex: "1",
+                          "min-width": "0",
+                        }}
+                      >
+                        {item}
+                      </span>
+                      <ctx.ui.Button
+                        variant="ghost"
+                        size="small"
+                        disabled={busy()}
+                        onClick={() => props.onSave(props.items().filter((entry) => entry !== item))}
+                      >
+                        ×
+                      </ctx.ui.Button>
+                    </div>
+                  )}
+                </For>
+              )}
+            </div>
+            <div
+              style={{
+                display: "flex",
+                "align-items": "center",
+                gap: "6px",
+                width: "100%",
+                "box-sizing": "border-box",
+              }}
+            >
+              <div style={{ flex: "1", "min-width": "0" }}>
+                <ctx.ui.TextInput
+                  label={`Add ${props.title}`}
+                  placeholder={props.placeholder}
+                  value={draft()}
+                  disabled={busy()}
+                  onInput={setDraft}
+                  onSubmit={addItem}
+                />
+              </div>
+              <ctx.ui.Button variant="neutral" disabled={busy()} onClick={addItem}>
+                Add
+              </ctx.ui.Button>
+            </div>
+          </div>
+        </ctx.ui.SettingsRow>
+      );
+    };
 
     const openStatusDialog = (): void => {
       void refreshStatus(true);
@@ -315,8 +528,8 @@ export default Plugin.define({
           current.projectPath ||
           (session?.directory ? `${session.directory}/.opencode/sandbox.json` : "");
         return {
-          icon: current.enabled ? "lock" : "warning",
-          tone: current.enabled ? "success" : "warning",
+          icon: current.enabled ? "lock" : ctx.icons.lockOpen,
+          tone: current.enabled ? "success" : "danger",
           label: pillLabel(current),
           title: current.summary || pillLabel(current),
           rows: [
@@ -387,19 +600,18 @@ export default Plugin.define({
       },
     });
 
+    ctx.add(Style, TITLEBAR_PILL_CSS);
+
     ctx.add(TitlebarItem, () => {
       const current = status();
       return {
         id: "sandbox",
         label: pillLabel(current),
-        title:
-          current.summary ||
-          (current.enabled
-            ? "Sandbox active (click to disable)"
-            : "Sandbox disabled (click to enable)"),
-        icon: "lock" as const,
+        title: current.enabled
+          ? `Sandbox active${current.summary ? ` — ${current.summary}` : " (click to disable)"}`
+          : "Sandbox disabled (click to enable)",
+        icon: current.enabled ? ctx.icons.lockClosed : ctx.icons.lockOpen,
         busy: busy(),
-        pressed: current.enabled,
         run: () => void toggleSandbox(),
       };
     });
@@ -426,8 +638,8 @@ export default Plugin.define({
               <ctx.ui.Select
                 label="Save settings changes to"
                 options={[
-                  { value: "project", label: "Project (.opencode/sandbox.json)" },
                   { value: "global", label: "Global (~/.config/opencode/sandbox.json)" },
+                  { value: "project", label: "Project (.opencode/sandbox.json)" },
                 ]}
                 value={settingsScope()}
                 disabled={busy()}
@@ -442,7 +654,8 @@ export default Plugin.define({
             >
               <ctx.ui.Switch
                 label="Enable sandbox"
-                checked={status().enabled}
+                hideLabel
+                checked={activeSettings().enabled}
                 disabled={busy()}
                 onChange={(checked) => void updateSettings({ enabled: checked })}
               />
@@ -453,6 +666,7 @@ export default Plugin.define({
             >
               <ctx.ui.Switch
                 label="Read-only mode"
+                hideLabel
                 checked={status().readOnly}
                 disabled={busy() || !status().enabled}
                 onChange={() => void toggleReadOnly()}
@@ -464,7 +678,8 @@ export default Plugin.define({
             >
               <ctx.ui.Switch
                 label="Sandbox user shell"
-                checked={status().settings.sandboxUserShell}
+                hideLabel
+                checked={activeSettings().sandboxUserShell}
                 disabled={busy()}
                 onChange={(checked) => void updateSettings({ sandboxUserShell: checked })}
               />
@@ -476,11 +691,11 @@ export default Plugin.define({
               <ctx.ui.Select
                 label="Persist Allow always to"
                 options={[
-                  { value: "project", label: "Project (.opencode/sandbox.json)" },
-                  { value: "global", label: "Global (~/.config/opencode/sandbox.json)" },
                   { value: "session", label: "Session only" },
+                  { value: "global", label: "Global (~/.config/opencode/sandbox.json)" },
+                  { value: "project", label: "Project (.opencode/sandbox.json)" },
                 ]}
-                value={status().settings.persistAlwaysTo}
+                value={activeSettings().persistAlwaysTo}
                 disabled={busy()}
                 onChange={(value: string) => {
                   if (value === "project" || value === "global" || value === "session") {
@@ -490,23 +705,203 @@ export default Plugin.define({
               />
             </ctx.ui.SettingsRow>
           </ctx.ui.SettingsSection>
-          <ctx.ui.SettingsSection title="Active Policy">
+          <ctx.ui.SettingsSection title="Network Policies">
             <ctx.ui.SettingsRow
+              title="Enable network sandbox"
+              description="Enforce network domain and socket rules (turn off for unrestricted network access)."
+            >
+              <ctx.ui.Switch
+                label="Enable network sandbox"
+                hideLabel
+                checked={!activeSettings().networkDisabled}
+                disabled={busy()}
+                onChange={(checked) => void updateSettings({ networkDisabled: !checked })}
+              />
+            </ctx.ui.SettingsRow>
+            <PolicyListEditor
               title="Allowed domains"
-              description={status().settings.allowedDomains.join(", ") || "(none)"}
+              description="Hostnames and wildcards permitted without prompting."
+              placeholder="e.g. api.github.com or *.npmjs.org"
+              emptyText="No allowed domains configured"
+              items={() => activeSettings().allowedDomains}
+              onSave={(allowedDomains) => void updateSettings({ allowedDomains })}
+            />
+            <PolicyListEditor
+              title="Denied domains"
+              description="Hostnames always blocked without prompting."
+              placeholder="e.g. evil.example"
+              emptyText="No denied domains configured"
+              items={() => activeSettings().deniedDomains}
+              onSave={(deniedDomains) => void updateSettings({ deniedDomains })}
+            />
+            <PolicyListEditor
+              title="Allowed ports"
+              description="Restrict outbound proxy connections to these TCP ports (1-65535). Empty allows all ports."
+              placeholder="e.g. 443 or 3000"
+              emptyText="All ports allowed (no port filter configured)"
+              items={() => activeSettings().allowedPorts.map(String)}
+              onSave={(entries) => {
+                const parsed = parseAllowedPorts(entries);
+                if (!parsed) {
+                  ctx.toast.show({
+                    title: "Sandbox",
+                    description: `Invalid port in "${entries.join(", ")}" (must be integers from 1 to 65535)`,
+                    variant: "error",
+                    icon: "circle-exclamation",
+                  });
+                  return;
+                }
+                void updateSettings({ allowedPorts: parsed });
+              }}
             />
             <ctx.ui.SettingsRow
+              title="Allow local port binding"
+              description="Allow sandboxed processes to bind local TCP/UDP ports."
+            >
+              <ctx.ui.Switch
+                label="Allow local port binding"
+                hideLabel
+                checked={activeSettings().allowLocalBinding}
+                disabled={busy()}
+                onChange={(checked) => void updateSettings({ allowLocalBinding: checked })}
+              />
+            </ctx.ui.SettingsRow>
+            <ctx.ui.SettingsRow
+              title="Allow all Unix sockets"
+              description="Allow access to any local Unix domain socket."
+            >
+              <ctx.ui.Switch
+                label="Allow all Unix sockets"
+                hideLabel
+                checked={activeSettings().allowAllUnixSockets}
+                disabled={busy()}
+                onChange={(checked) => void updateSettings({ allowAllUnixSockets: checked })}
+              />
+            </ctx.ui.SettingsRow>
+            <PolicyListEditor
+              title="Allowed Unix sockets"
+              description="Specific Unix socket paths permitted inside the sandbox."
+              placeholder="e.g. /var/run/docker.sock"
+              emptyText="No Unix sockets configured"
+              items={() => activeSettings().allowUnixSockets}
+              onSave={(allowUnixSockets) => void updateSettings({ allowUnixSockets })}
+            />
+            <ctx.ui.SettingsRow
+              title="SSH proxy"
+              description="Proxy SSH traffic through the sandbox SOCKS5 proxy."
+            >
+              <ctx.ui.Switch
+                label="SSH proxy"
+                hideLabel
+                checked={activeSettings().sshProxy}
+                disabled={busy()}
+                onChange={(checked) => void updateSettings({ sshProxy: checked })}
+              />
+            </ctx.ui.SettingsRow>
+            <ctx.ui.SettingsRow
+              title="Allow SSH agent socket"
+              description="Forward SSH_AUTH_SOCK into the sandbox."
+            >
+              <ctx.ui.Switch
+                label="Allow SSH agent socket"
+                hideLabel
+                checked={activeSettings().allowSSHAgentSocket}
+                disabled={busy()}
+                onChange={(checked) => void updateSettings({ allowSSHAgentSocket: checked })}
+              />
+            </ctx.ui.SettingsRow>
+          </ctx.ui.SettingsSection>
+          <ctx.ui.SettingsSection title="Filesystem Policies">
+            <ctx.ui.SettingsRow
+              title="Enable filesystem sandbox"
+              description="Enforce OS-level filesystem rules in shell commands (turn off for unrestricted shell filesystem access)."
+            >
+              <ctx.ui.Switch
+                label="Enable filesystem sandbox"
+                hideLabel
+                checked={!activeSettings().filesystemDisabled}
+                disabled={busy()}
+                onChange={(checked) => void updateSettings({ filesystemDisabled: !checked })}
+              />
+            </ctx.ui.SettingsRow>
+            <PolicyListEditor
               title="Allowed read paths"
-              description={status().settings.allowRead.join(", ") || "(none)"}
+              description="Directories and globs readable without prompting."
+              placeholder="e.g. ~/.config or /opt/data"
+              emptyText="No allowed read paths configured"
+              items={() => activeSettings().allowRead}
+              onSave={(allowRead) => void updateSettings({ allowRead })}
             />
-            <ctx.ui.SettingsRow
+            <PolicyListEditor
+              title="Denied read paths"
+              description="Paths blocked from reading unless overridden by a more specific allowRead."
+              placeholder="e.g. ~/.ssh or /home"
+              emptyText="No denied read paths configured"
+              items={() => activeSettings().denyRead}
+              onSave={(denyRead) => void updateSettings({ denyRead })}
+            />
+            <PolicyListEditor
               title="Allowed write paths"
-              description={status().settings.allowWrite.join(", ") || "(none)"}
+              description="Directories writable without prompting (also grants read access)."
+              placeholder="e.g. . or /tmp"
+              emptyText="No allowed write paths configured"
+              items={() => activeSettings().allowWrite}
+              onSave={(allowWrite) => void updateSettings({ allowWrite })}
+            />
+            <PolicyListEditor
+              title="Denied write paths"
+              description="Paths always blocked from writing (takes precedence over allowWrite)."
+              placeholder="e.g. .env or *.pem"
+              emptyText="No denied write paths configured"
+              items={() => activeSettings().denyWrite}
+              onSave={(denyWrite) => void updateSettings({ denyWrite })}
             />
             <ctx.ui.SettingsRow
-              title="Denied write paths"
-              description={status().settings.denyWrite.join(", ") || "(none)"}
+              title="Deny mandatory CWD dotfiles"
+              description="Block writes to .gitconfig, .bashrc, .mcp.json, etc. at project root."
+            >
+              <ctx.ui.Switch
+                label="Deny mandatory CWD dotfiles"
+                hideLabel
+                checked={activeSettings().denyMandatoryCwdFiles}
+                disabled={busy()}
+                onChange={(checked) => void updateSettings({ denyMandatoryCwdFiles: checked })}
+              />
+            </ctx.ui.SettingsRow>
+          </ctx.ui.SettingsSection>
+          <ctx.ui.SettingsSection title="Advanced & Config Files">
+            <PolicyListEditor
+              title="Ignored violations"
+              description="Suppress OS sandbox violation errors for specific commands and paths."
+              placeholder="e.g. git: /tmp/git-lock"
+              emptyText="No ignored violations configured"
+              items={() => activeSettings().ignoreViolations}
+              onSave={(ignoreViolations) => void updateSettings({ ignoreViolations })}
             />
+            <ctx.ui.SettingsRow
+              title="Enable sandbox_request_access tool"
+              description="Expose sandbox_status and sandbox_request_access tools to the agent."
+            >
+              <ctx.ui.Switch
+                label="Enable sandbox_request_access tool"
+                hideLabel
+                checked={activeSettings().enableAccessRequestTool}
+                disabled={busy()}
+                onChange={(checked) => void updateSettings({ enableAccessRequestTool: checked })}
+              />
+            </ctx.ui.SettingsRow>
+            <ctx.ui.SettingsRow
+              title="Load project sandbox.json"
+              description="Global-only setting: load per-project .opencode/sandbox.json overrides."
+            >
+              <ctx.ui.Switch
+                label="Load project sandbox.json"
+                hideLabel
+                checked={activeSettings().loadProjectConfig}
+                disabled={busy()}
+                onChange={(checked) => void updateSettings({ loadProjectConfig: checked })}
+              />
+            </ctx.ui.SettingsRow>
             <ctx.ui.SettingsRow
               title="Configuration files"
               description={`Project: ${status().projectPath || ".opencode/sandbox.json"}`}

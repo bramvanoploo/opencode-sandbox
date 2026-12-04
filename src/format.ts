@@ -78,6 +78,9 @@ export function formatSandboxConfiguration(
             ? ['  Warning: "*" allows all domains and disables per-domain prompts.']
             : []),
           `  Denied domains:  ${config.network?.deniedDomains?.join(", ") || "(none)"}`,
+          ...(config.network?.allowedPorts?.length
+            ? [`  Allowed ports:   ${config.network.allowedPorts.join(", ")}`]
+            : []),
           ...(allowances.domains.length
             ? [`  Session allowed: ${allowances.domains.join(", ")}`]
             : []),

@@ -20,7 +20,7 @@
 - **Composer Pill**: displays `Sandbox`, `Read-only`, or `Sandbox off` (plus `· N temp` when session grants are active) with quick actions to toggle sandboxing, toggle read-only mode, clear session grants, view rules & audit log, open Settings, or open project/global `sandbox.json`.
 - **Titlebar Button**: lock pill showing active/busy state that toggles the sandbox on click.
 - **Status & Audit Log Dialog**: shows active rules and the recent access log, with **Refresh**, **Read-only**, **Clear grants**, **Enable/Disable**, and **Close** actions.
-- **Settings Page (`Settings → Sandbox`)**: toggle `enabled`, `readOnly`, `sandboxUserShell`, and `persistAlwaysTo` (choosing project or global `sandbox.json`), inspect active rules, and open config files.
+- **Settings Page (`Settings → Sandbox`)**: choose whether edits target Global or Project `sandbox.json` (default: Global), toggle runtime options (`Enable sandbox`, `Enable network sandbox`, `Enable filesystem sandbox`, `Sandbox user shell`, `Persist approvals to` defaulting to Session Only), manage `Allowed domains`, `Denied domains`, `Allowed ports`, Unix sockets, read/write rules, and `Ignore violations`, and open config files.
 - **Command Palette & Shortcut**: `Alt+S` toggles the sandbox; commands are registered for toggle, read-only mode, clear session grants, status & audit log, and settings.
 
 ## Startup & Optional Agent Tools

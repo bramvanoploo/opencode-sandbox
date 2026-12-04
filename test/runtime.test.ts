@@ -302,3 +302,20 @@ test("buildRuntimeConfig readOnly overrides filesystem.disabled and clears allow
   assert.equal(cfg.filesystem.disabled, false);
   assert.deepEqual(cfg.filesystem.allowWrite, []);
 });
+
+test("buildRuntimeConfig delegates allowedDomains to askCallback when allowedPorts is non-empty", () => {
+  const cfg = buildRuntimeConfig({
+    config: {
+      ...DEFAULT_CONFIG,
+      network: {
+        allowedDomains: ["github.com"],
+        deniedDomains: [],
+        allowedPorts: [443],
+      },
+    },
+    platform: "linux",
+    baseCwd: "/tmp",
+  });
+  assert.deepEqual(cfg.network.allowedDomains, []);
+  assert.equal(cfg.network.strictAllowlist, false);
+});

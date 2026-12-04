@@ -4,7 +4,17 @@ import { Plugin } from "@opencode/plugin";
 import type { Context as PluginContext } from "@opencode/plugin/promise/plugin";
 import type { RpcRegistration } from "@opencode/plugin/promise/rpc";
 
-import { getConfigPaths, loadConfig, updateConfigSettings, type PersistScope, type SandboxConfig } from "./config.js";
+import {
+  DEFAULT_CONFIG,
+  getConfigPaths,
+  loadConfig,
+  mergeConfigLayers,
+  parseAllowedPorts,
+  readConfigLayer,
+  updateConfigSettings,
+  type PersistScope,
+  type SandboxConfig,
+} from "./config.js";
 import {
   formatSandboxConfiguration,
   formatSandboxStatus,
@@ -19,7 +29,7 @@ import {
   type SandboxHooksRuntime,
 } from "./hooks.js";
 import { PermissionCoordinator } from "./permissions.js";
-import { canonicalizePath } from "./policy.js";
+import { canonicalizePath, domainIsAllowed } from "./policy.js";
 import { isRecord, SandboxRpc } from "./rpc.js";
 import {
   clearSessionAllowances,
@@ -51,6 +61,34 @@ async function resetSandboxManager(
   } catch {
     // Ignore cleanup errors.
   }
+}
+
+function toSettingsSnapshot(config: SandboxConfig) {
+  return {
+    enabled: config.enabled ?? true,
+    sandboxUserShell: config.sandboxUserShell ?? true,
+    enableAccessRequestTool: config.enableAccessRequestTool ?? false,
+    loadProjectConfig: config.loadProjectConfig ?? true,
+    persistAlwaysTo: config.persistAlwaysTo ?? "session",
+    networkDisabled: config.network?.disabled === true,
+    allowLocalBinding: config.network?.allowLocalBinding === true,
+    allowAllUnixSockets: config.network?.allowAllUnixSockets === true,
+    allowSSHAgentSocket: config.network?.allowSSHAgentSocket === true,
+    sshProxy: config.network?.sshProxy !== false,
+    filesystemDisabled: config.filesystem?.disabled === true,
+    denyMandatoryCwdFiles: config.filesystem?.denyMandatoryCwdFiles !== false,
+    allowedDomains: config.network?.allowedDomains ?? [],
+    deniedDomains: config.network?.deniedDomains ?? [],
+    allowedPorts: config.network?.allowedPorts ?? [],
+    allowUnixSockets: config.network?.allowUnixSockets ?? [],
+    allowRead: config.filesystem?.allowRead ?? [],
+    denyRead: config.filesystem?.denyRead ?? [],
+    allowWrite: config.filesystem?.allowWrite ?? [],
+    denyWrite: config.filesystem?.denyWrite ?? [],
+    ignoreViolations: Object.entries(config.ignoreViolations ?? {}).map(
+      ([cmd, paths]) => `${cmd}: ${(paths ?? []).join(", ")}`,
+    ),
+  };
 }
 
 export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
@@ -160,14 +198,35 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
             }
 
             try {
-              await initializeSandbox(sandboxManager, {
-                config,
-                allowances,
-                platform,
-                baseCwd: defaultCwd,
-                extraDomains: permissions.onceDomainRefCounts.keys(),
-                readOnly: readOnlyMode,
-              });
+              await initializeSandbox(
+                sandboxManager,
+                {
+                  config,
+                  allowances,
+                  platform,
+                  baseCwd: defaultCwd,
+                  extraDomains: permissions.onceDomainRefCounts.keys(),
+                  readOnly: readOnlyMode,
+                },
+                async ({ host, port }) => {
+                  const latest = getConfig();
+                  const ports = latest.network?.allowedPorts ?? [];
+                  const target = `${host}:${port ?? "unknown"}`;
+                  if (ports.length > 0 && (port === undefined || !ports.includes(port))) {
+                    permissions.recordDeniedNetwork(
+                      target,
+                      `port ${port ?? "unknown"} not in allowedPorts`,
+                    );
+                    return false;
+                  }
+                  const effective = permissions.effectiveAllowances(latest);
+                  const allowed = domainIsAllowed(host, effective.domains);
+                  if (!allowed) {
+                    permissions.recordDeniedNetwork(target, "domain not allowed");
+                  }
+                  return allowed;
+                },
+              );
               if (epoch !== lifecycleEpoch) {
                 await resetSandboxManager(sandboxManager, true);
                 return { ok: false, message: "Sandbox enable aborted" };
@@ -282,6 +341,11 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
         status: async () => {
           const config = getConfig();
           const paths = getConfigPaths(defaultCwd);
+          const globalOnlyConfig = mergeConfigLayers(
+            DEFAULT_CONFIG,
+            readConfigLayer(paths.globalPath),
+            {},
+          );
           return {
             enabled: sandboxEnabled,
             initialized: sandboxInitialized,
@@ -299,15 +363,8 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
               sandboxEnabled,
             ),
             auditLog: permissions.getAuditLog(),
-            settings: {
-              enabled: config.enabled ?? true,
-              sandboxUserShell: config.sandboxUserShell ?? true,
-              persistAlwaysTo: config.persistAlwaysTo ?? "project",
-              allowedDomains: config.network?.allowedDomains ?? [],
-              allowRead: config.filesystem?.allowRead ?? [],
-              allowWrite: config.filesystem?.allowWrite ?? [],
-              denyWrite: config.filesystem?.denyWrite ?? [],
-            },
+            settings: toSettingsSnapshot(config),
+            globalSettings: toSettingsSnapshot(globalOnlyConfig),
           };
         },
         toggle: async () => {
@@ -339,30 +396,82 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
         updateSettings: async (input) => {
           const data = isRecord(input) ? input : {};
           const scope = data.scope === "global" ? "global" : "project";
-          const enabled = typeof data.enabled === "boolean" ? data.enabled : undefined;
-          const sandboxUserShell =
-            typeof data.sandboxUserShell === "boolean" ? data.sandboxUserShell : undefined;
+          const optBool = (key: string): boolean | undefined =>
+            typeof data[key] === "boolean" ? (data[key] as boolean) : undefined;
+          const optStrings = (key: string): string[] | undefined =>
+            Array.isArray(data[key])
+              ? data[key].filter((v): v is string => typeof v === "string")
+              : undefined;
+          const rawIgnore = optStrings("ignoreViolations");
+          let ignoreViolations: Record<string, string[]> | undefined;
+          if (rawIgnore) {
+            ignoreViolations = {};
+            for (const line of rawIgnore) {
+              const idx = line.indexOf(":");
+              const cmd = idx === -1 ? "" : line.slice(0, idx).trim();
+              if (!cmd) {
+                const msg = 'Invalid ignoreViolations entry (expected "command: path1, path2")';
+                await runtime.emitNotify("error", msg, "Sandbox");
+                return { ok: false, message: msg };
+              }
+              const pathsList = line
+                .slice(idx + 1)
+                .split(",")
+                .map((p) => p.trim())
+                .filter(Boolean);
+              if (pathsList.length === 0) {
+                const msg = 'Invalid ignoreViolations entry (expected "command: path1, path2")';
+                await runtime.emitNotify("error", msg, "Sandbox");
+                return { ok: false, message: msg };
+              }
+              ignoreViolations[cmd] = pathsList;
+            }
+          }
+          const enabled = optBool("enabled");
           const persistAlwaysTo: PersistScope | undefined =
             data.persistAlwaysTo === "project" ||
             data.persistAlwaysTo === "global" ||
             data.persistAlwaysTo === "session"
               ? data.persistAlwaysTo
               : undefined;
+          const allowedPorts =
+            data.allowedPorts !== undefined ? parseAllowedPorts(data.allowedPorts) : undefined;
+          if (data.allowedPorts !== undefined && allowedPorts === undefined) {
+            const msg = "Invalid port number (must be integer 1-65535)";
+            await runtime.emitNotify("error", msg, "Sandbox");
+            return { ok: false, message: msg };
+          }
           const paths = getConfigPaths(defaultCwd);
           const targetPath = scope === "global" ? paths.globalPath : paths.projectPath;
           try {
             updateConfigSettings(targetPath, {
-              ...(enabled !== undefined ? { enabled } : {}),
-              ...(sandboxUserShell !== undefined ? { sandboxUserShell } : {}),
-              ...(persistAlwaysTo !== undefined ? { persistAlwaysTo } : {}),
+              enabled,
+              sandboxUserShell: optBool("sandboxUserShell"),
+              enableAccessRequestTool: optBool("enableAccessRequestTool"),
+              loadProjectConfig: optBool("loadProjectConfig"),
+              persistAlwaysTo,
+              networkDisabled: optBool("networkDisabled"),
+              allowLocalBinding: optBool("allowLocalBinding"),
+              allowAllUnixSockets: optBool("allowAllUnixSockets"),
+              allowSSHAgentSocket: optBool("allowSSHAgentSocket"),
+              sshProxy: optBool("sshProxy"),
+              filesystemDisabled: optBool("filesystemDisabled"),
+              denyMandatoryCwdFiles: optBool("denyMandatoryCwdFiles"),
+              allowedDomains: optStrings("allowedDomains"),
+              deniedDomains: optStrings("deniedDomains"),
+              allowedPorts,
+              allowUnixSockets: optStrings("allowUnixSockets"),
+              allowRead: optStrings("allowRead"),
+              denyRead: optStrings("denyRead"),
+              allowWrite: optStrings("allowWrite"),
+              denyWrite: optStrings("denyWrite"),
+              ignoreViolations,
             });
-            if (enabled !== undefined) {
-              if (enabled && !sandboxEnabled) {
-                const res = await runtime.enableSandbox(false);
-                if (!res.ok) return { ok: false, message: res.message };
-              } else if (!enabled && sandboxEnabled) {
-                await runtime.disableSandbox();
-              }
+            if (enabled === true && !sandboxEnabled) {
+              const res = await runtime.enableSandbox(false);
+              if (!res.ok) return { ok: false, message: res.message };
+            } else if (enabled === false && sandboxEnabled) {
+              await runtime.disableSandbox();
             } else {
               refreshSandbox(getConfig());
             }

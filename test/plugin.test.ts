@@ -18,6 +18,7 @@ function createMockManager(): {
     wraps: Array<{ command: string; shell?: string }>;
     cleanups: number;
     resets: number;
+    askCallback?: (params: { host: string; port: number }) => Promise<boolean>;
   };
 } {
   const state = {
@@ -26,11 +27,16 @@ function createMockManager(): {
     wraps: [] as Array<{ command: string; shell?: string }>,
     cleanups: 0,
     resets: 0,
+    askCallback: undefined as ((params: { host: string; port: number }) => Promise<boolean>) | undefined,
   };
   const manager = {
-    initialize: async (cfg: any) => {
+    initialize: async (
+      cfg: any,
+      askCallback?: (params: { host: string; port: number }) => Promise<boolean>,
+    ) => {
       state.initialized = true;
       state.configs.push(cfg);
+      state.askCallback = askCallback;
     },
     updateConfig: (cfg: any) => {
       state.configs.push(cfg);
@@ -363,11 +369,11 @@ test("blocks denyRead and denyWrite without prompting, allows project files", as
   assert.equal(h.permissionRequests.length, 0);
 });
 
-test("native permission prompt: reject blocks, once allows once, always persists to project sandbox.json", async (t) => {
-  const { root, projectDir } = setupTempEnv(t);
+test("native permission prompt: reject blocks, once allows once, always persists to global sandbox.json", async (t) => {
+  const { root, globalDir, projectDir } = setupTempEnv(t);
   writeFileSync(
     join(projectDir, ".opencode", "sandbox.json"),
-    JSON.stringify({ filesystem: { allowWrite: ["."] } }),
+    JSON.stringify({ persistAlwaysTo: "global", filesystem: { allowWrite: ["."] } }),
   );
   const outsideFile = join(root, "outside.txt");
   writeFileSync(outsideFile, "outside");
@@ -395,12 +401,12 @@ test("native permission prompt: reject blocks, once allows once, always persists
   await h.runToolBefore("read", { path: outsideFile });
   assert.equal(h.permissionRequests.length, 3);
 
-  const saved = JSON.parse(readFileSync(join(projectDir, ".opencode", "sandbox.json"), "utf8"));
+  const saved = JSON.parse(readFileSync(join(globalDir, "sandbox.json"), "utf8"));
   assert.ok(saved.filesystem.allowRead.includes(outsideFile));
 });
 
 test("shell domain prompting: once retains temporary domain until execute.after; always persists", async (t) => {
-  const { projectDir } = setupTempEnv(t);
+  const { globalDir, projectDir } = setupTempEnv(t);
   let decision: "once" | "always" | "reject" = "once";
   const h = createHarness(projectDir, { permissionHandler: () => decision });
   const cleanup = await h.start();
@@ -409,7 +415,7 @@ test("shell domain prompting: once retains temporary domain until execute.after;
   // Denied domain fails without prompting.
   writeFileSync(
     join(projectDir, ".opencode", "sandbox.json"),
-    JSON.stringify({ network: { deniedDomains: ["evil.example"] } }),
+    JSON.stringify({ persistAlwaysTo: "global", network: { deniedDomains: ["evil.example"] } }),
   );
   await assert.rejects(
     () => h.runToolBefore("shell", { command: "curl https://evil.example/data" }, "call_denied"),
@@ -435,10 +441,10 @@ test("shell domain prompting: once retains temporary domain until execute.after;
   assert.equal(h.state.cleanups, 1);
   assert.equal(h.state.configs.at(-1).network.allowedDomains.includes("once.example"), false);
 
-  // "always" persists to .opencode/sandbox.json.
+  // "always" persists to global sandbox.json by default.
   decision = "always";
   await h.runToolBefore("bash", { command: "curl https://always.example/api" }, "call_always");
-  const saved = JSON.parse(readFileSync(join(projectDir, ".opencode", "sandbox.json"), "utf8"));
+  const saved = JSON.parse(readFileSync(join(globalDir, "sandbox.json"), "utf8"));
   assert.ok(saved.network.allowedDomains.includes("always.example"));
 });
 
@@ -693,10 +699,10 @@ test("shell custom cwd is checked and never shifts shared OS sandbox baseCwd", a
 });
 
 test("delayed permission.replied after assert() resolves still persists Allow always", async (t) => {
-  const { root, projectDir } = setupTempEnv(t);
+  const { root, globalDir, projectDir } = setupTempEnv(t);
   writeFileSync(
     join(projectDir, ".opencode", "sandbox.json"),
-    JSON.stringify({ filesystem: { allowWrite: ["."] } }),
+    JSON.stringify({ persistAlwaysTo: "global", filesystem: { allowWrite: ["."] } }),
   );
   const outsideFile = join(root, "delayed.txt");
   writeFileSync(outsideFile, "hi");
@@ -709,7 +715,7 @@ test("delayed permission.replied after assert() resolves still persists Allow al
   t.after(cleanup);
 
   await h.runToolBefore("read", { path: outsideFile });
-  const saved = JSON.parse(readFileSync(join(projectDir, ".opencode", "sandbox.json"), "utf8"));
+  const saved = JSON.parse(readFileSync(join(globalDir, "sandbox.json"), "utf8"));
   assert.ok(saved.filesystem.allowRead.includes(outsideFile));
 });
 
@@ -835,12 +841,12 @@ test("READ_TOOLS without explicit path enforce readPolicy on sessionCwd", async 
 });
 
 test("symlinked defaultCwd matches events, handles shell({ cwd: '.' }), and non-local cd resets sessionCwd", async (t) => {
-  const { root, projectDir } = setupTempEnv(t);
+  const { root, globalDir, projectDir } = setupTempEnv(t);
   const linkDir = join(root, "project-link");
   symlinkSync(projectDir, linkDir);
   writeFileSync(
     join(projectDir, ".opencode", "sandbox.json"),
-    JSON.stringify({ filesystem: { allowWrite: ["."] } }),
+    JSON.stringify({ persistAlwaysTo: "global", filesystem: { allowWrite: ["."] } }),
   );
   const outsideFile = join(root, "outside-sym.txt");
   writeFileSync(outsideFile, "x");
@@ -855,7 +861,7 @@ test("symlinked defaultCwd matches events, handles shell({ cwd: '.' }), and non-
 
   // Event location using symlinked path still correlates "always" reply.
   await h.runToolBefore("read", { path: outsideFile });
-  const saved = JSON.parse(readFileSync(join(projectDir, ".opencode", "sandbox.json"), "utf8"));
+  const saved = JSON.parse(readFileSync(join(globalDir, "sandbox.json"), "utf8"));
   assert.ok(saved.filesystem.allowRead.includes(outsideFile));
 
   // Remote cd output resets sessionCwd back to defaultCwd instead of creating bogus local path.
@@ -1189,6 +1195,65 @@ test("read-only mode, session reset, audit log, and settings RPC work end to end
     readOnly: boolean;
   };
   assert.equal(roWhileDisabled.readOnly, false);
+});
+
+test("allowedPorts enforces port filtering via askCallback and validates updateSettings", async (t) => {
+  const { projectDir } = setupTempEnv(t);
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({
+      network: {
+        allowedDomains: ["github.com"],
+        allowedPorts: [443],
+      },
+    }),
+  );
+
+  const h = createHarness(projectDir);
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  assert.ok(h.state.askCallback);
+  assert.equal(await h.state.askCallback!({ host: "github.com", port: 443 }), true);
+  assert.equal(await h.state.askCallback!({ host: "github.com", port: 8443 }), false);
+  assert.equal(await h.state.askCallback!({ host: "evil.com", port: 443 }), false);
+
+  const status = (await h.rpcHandlers.get("status")!()) as any;
+  assert.deepEqual(status.settings.allowedPorts, [443]);
+  assert.deepEqual(status.globalSettings.allowedPorts, []);
+  assert.ok(status.auditLog.some((e: any) => e.target === "github.com:8443"));
+
+  const badPort = (await h.rpcHandlers.get("updateSettings")!({
+    scope: "project",
+    allowedPorts: [70000],
+  })) as { ok: boolean };
+  assert.equal(badPort.ok, false);
+
+  const goodPort = (await h.rpcHandlers.get("updateSettings")!({
+    scope: "project",
+    allowedPorts: [443, 3000],
+  })) as { ok: boolean };
+  assert.equal(goodPort.ok, true);
+
+  const badIgnore = (await h.rpcHandlers.get("updateSettings")!({
+    scope: "project",
+    ignoreViolations: ["git"],
+  })) as { ok: boolean; message: string };
+  assert.equal(badIgnore.ok, false);
+  assert.ok(badIgnore.message.includes("Invalid ignoreViolations"));
+
+  const emptyIgnorePaths = (await h.rpcHandlers.get("updateSettings")!({
+    scope: "project",
+    ignoreViolations: ["git: "],
+  })) as { ok: boolean; message: string };
+  assert.equal(emptyIgnorePaths.ok, false);
+  assert.ok(emptyIgnorePaths.message.includes("Invalid ignoreViolations"));
+
+  const validIgnore = (await h.rpcHandlers.get("updateSettings")!({
+    scope: "project",
+    ignoreViolations: ["git: /tmp"],
+  })) as { ok: boolean };
+  assert.equal(validIgnore.ok, true);
 });
 
 test("enabling after enabled:false startup enforces hooks, read-only blocks write request_access, and updateSettings surfaces enable errors", async (t) => {

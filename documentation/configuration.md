@@ -16,7 +16,7 @@ See [`sandbox.json`](../sandbox.json) for an example configuration.
   "sandboxUserShell": true,          // Set false to only sandbox agent `shell` tool calls
   "enableAccessRequestTool": false,  // Enable sandbox_status and sandbox_request_access tools
   "loadProjectConfig": true,         // Global-only: set false to ignore .opencode/sandbox.json
-  "persistAlwaysTo": "project",      // Where "Allow always" syncs rules: "project" | "global" | "session"
+  "persistAlwaysTo": "session",      // Where "Allow always" syncs rules: "session" | "global" | "project"
   "network": {
     "disabled": false,               // Set true to disable network proxy/--unshare-net while keeping fs sandbox
     "allowLocalBinding": true,
@@ -25,7 +25,8 @@ See [`sandbox.json`](../sandbox.json) for an example configuration.
     "sshProxy": true,
     "allowSSHAgentSocket": false,
     "allowedDomains": ["github.com", "*.github.com"],
-    "deniedDomains": []
+    "deniedDomains": [],
+    "allowedPorts": []               // Optional TCP ports (1-65535); empty allows all ports
   },
   "filesystem": {
     // Reads: most specific matching rule wins; allowRead wins ties.
