@@ -108,7 +108,20 @@ See [`sandbox.json`](./sandbox.json) for an example configuration.
     // Writes: denyWrite takes precedence over allowWrite and is never prompted.
     // allowWrite also grants read access to the same paths.
     "allowWrite": [".", "/tmp"],
-    "denyWrite": [".env", ".env.*", "*.pem", "*.key"]
+    "denyWrite": [
+      ".env",
+      ".env.*",
+      "*.pem",
+      "*.key",
+      ".opencode/sandbox.json",
+      "opencode.json",
+      "opencode.jsonc",
+      ".opencode/opencode.json",
+      ".opencode/opencode.jsonc",
+      "~/.config/opencode/sandbox.json",
+      "~/.config/opencode/opencode.json",
+      "~/.config/opencode/opencode.jsonc"
+    ]
   }
 }
 ```
