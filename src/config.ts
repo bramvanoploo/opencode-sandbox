@@ -80,7 +80,20 @@ export const DEFAULT_CONFIG: SandboxConfig = {
     denyRead: ["/Users", "/home"],
     allowRead: [".", "~/.config", "~/.local", "Library"],
     allowWrite: [".", "/tmp"],
-    denyWrite: [".env", ".env.*", "*.pem", "*.key"],
+    denyWrite: [
+      ".env",
+      ".env.*",
+      "*.pem",
+      "*.key",
+      ".opencode/sandbox.json",
+      "opencode.json",
+      "opencode.jsonc",
+      ".opencode/opencode.json",
+      ".opencode/opencode.jsonc",
+      "~/.config/opencode/sandbox.json",
+      "~/.config/opencode/opencode.json",
+      "~/.config/opencode/opencode.jsonc",
+    ],
   },
 };
 

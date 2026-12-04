@@ -348,6 +348,9 @@ test("blocks denyRead and denyWrite without prompting, allows project files", as
   await assert.rejects(() => h.runToolBefore("write", { path: ".env", content: "x" }), /denyWrite/);
   await assert.rejects(() => h.runToolBefore("edit", { path: ".env" }), /denyWrite/);
   await assert.rejects(() => h.runToolBefore("write", { path: "cert.pem", content: "x" }), /denyWrite/);
+  await assert.rejects(() => h.runToolBefore("write", { path: ".opencode/sandbox.json", content: "{}" }), /denyWrite/);
+  await assert.rejects(() => h.runToolBefore("edit", { path: "opencode.json" }), /denyWrite/);
+  await assert.rejects(() => h.runToolBefore("write", { path: ".opencode/opencode.json", content: "{}" }), /denyWrite/);
   assert.equal(h.permissionRequests.length, 0);
 
   // denyRead blocks read and edit when configured inside project.
