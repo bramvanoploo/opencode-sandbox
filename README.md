@@ -14,6 +14,37 @@ Sandboxes OpenCode like this:
 
 ## Installation
 
+### Via npm (recommended)
+
+```bash
+opencode plugin add @bramvanoploo/opencode-sandbox
+```
+
+Or add `"@bramvanoploo/opencode-sandbox"` to `"plugins"` in your global `~/.config/opencode/opencode.json` (or a project-level `opencode.json`):
+
+```jsonc
+{
+  "plugins": [
+    "@bramvanoploo/opencode-sandbox"
+  ]
+}
+```
+
+Or pass inline plugin options:
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "@bramvanoploo/opencode-sandbox",
+      "options": {
+        "enableAccessRequestTool": true
+      }
+    }
+  ]
+}
+```
+
 ### From a local checkout
 
 Clone and build the plugin:
@@ -25,45 +56,16 @@ npm install
 npm run build
 ```
 
-Then add the checkout path to `"plugins"` in your global `~/.config/opencode/opencode.json` (or a project-level `opencode.json`):
-
-```jsonc
-{
-  "plugins": [
-    "/path/to/opencode-sandbox"
-  ]
-}
-```
-
-Or pass inline plugin options:
-
-```jsonc
-{
-  "plugins": [
-    {
-      "package": "/path/to/opencode-sandbox",
-      "options": {
-        "enableAccessRequestTool": true
-      }
-    }
-  ]
-}
-```
-
-### Via OpenCode CLI (Git / npm specifier)
-
-```bash
-opencode plugin add <git-or-npm-specifier>
-```
+Then add `/path/to/opencode-sandbox` to `"plugins"` in your `opencode.json`.
 
 ## Uninstallation
 
 1. **Remove the plugin entry:**
    - If installed via `opencode plugin add`, run:
      ```bash
-     opencode plugin remove <package-specifier>
+     opencode plugin remove @bramvanoploo/opencode-sandbox
      ```
-   - Otherwise, remove the `"/path/to/opencode-sandbox"` entry from `"plugins"` in `~/.config/opencode/opencode.json` (and any project `opencode.json`).
+   - Otherwise, remove the `"@bramvanoploo/opencode-sandbox"` (or local path) entry from `"plugins"` in `~/.config/opencode/opencode.json` (and any project `opencode.json`).
 2. **Optional — remove sandbox config files:**
    ```bash
    rm -f ~/.config/opencode/sandbox.json .opencode/sandbox.json

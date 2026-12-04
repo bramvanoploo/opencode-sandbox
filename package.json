@@ -1,7 +1,15 @@
 {
-  "name": "opencode-sandbox",
+  "name": "@bramvanoploo/opencode-sandbox",
   "version": "0.1.0",
   "description": "OS-level sandboxing plugin for OpenCode with native permission prompts",
+  "homepage": "https://github.com/bramvanoploo/opencode-sandbox#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bramvanoploo/opencode-sandbox.git"
+  },
+  "bugs": {
+    "url": "https://github.com/bramvanoploo/opencode-sandbox/issues"
+  },
   "keywords": [
     "opencode",
     "opencode-plugin",
@@ -37,12 +45,16 @@
     "sandbox.json"
   ],
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "check": "tsc --noEmit",
     "test": "tsc -p tsconfig.test.json && node --test .test-build/test/*.test.js",
     "test:coverage": "tsc -p tsconfig.test.json && node --test --experimental-test-coverage --test-coverage-include='.test-build/src/**' .test-build/test/*.test.js",
-    "all": "npm run check && npm run build && npm test"
+    "all": "npm run check && npm run build && npm test",
+    "prepublishOnly": "npm run all"
   },
   "dependencies": {
     "@carderne/sandbox-runtime": "^0.0.81",
