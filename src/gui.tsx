@@ -182,14 +182,14 @@ function formatAuditLines(entries: AuditEntry[]): string {
 
 const LOCK_CLOSED_SVG =
   '<svg id="opencode-sandbox-lock-closed" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">' +
-  '<rect x="3" y="7.5" width="10" height="6.5" rx="1.5" stroke="#22c55e" stroke-width="1.5"/>' +
-  '<path d="M5.25 7.5V5.25a2.75 2.75 0 0 1 5.5 0V7.5" stroke="#22c55e" stroke-width="1.5" stroke-linecap="round"/>' +
+  '<rect x="3" y="7.5" width="10" height="6.5" rx="1.5" stroke="#3f8f5b" stroke-width="1.5"/>' +
+  '<path d="M5.25 7.5V5.25a2.75 2.75 0 0 1 5.5 0V7.5" stroke="#3f8f5b" stroke-width="1.5" stroke-linecap="round"/>' +
   "</svg>";
 
 const LOCK_OPEN_SVG =
   '<svg id="opencode-sandbox-lock-open" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">' +
-  '<rect x="3" y="7.5" width="10" height="6.5" rx="1.5" stroke="#ef4444" stroke-width="1.5"/>' +
-  '<path d="M5.25 7.5V5.25a2.75 2.75 0 0 1 5.3-1" stroke="#ef4444" stroke-width="1.5" stroke-linecap="round"/>' +
+  '<rect x="3" y="7.5" width="10" height="6.5" rx="1.5" stroke="#b94a48" stroke-width="1.5"/>' +
+  '<path d="M5.25 7.5V5.25a2.75 2.75 0 0 1 5.3-1" stroke="#b94a48" stroke-width="1.5" stroke-linecap="round"/>' +
   "</svg>";
 
 const TITLEBAR_PILL_CSS = `
@@ -199,18 +199,18 @@ button[aria-label^="Sandbox active"],
 button[aria-label^="Sandbox active"] *,
 button[title^="Sandbox active"],
 button[title^="Sandbox active"] * {
-  color: #22c55e !important;
+  color: #3f8f5b !important;
 }
 button:has(#opencode-sandbox-lock-closed),
 button[aria-label^="Sandbox active"],
 button[title^="Sandbox active"] {
-  background-color: rgba(34, 197, 94, 0.14) !important;
-  border-color: rgba(34, 197, 94, 0.35) !important;
+  background-color: rgba(63, 143, 91, 0.12) !important;
+  border-color: rgba(63, 143, 91, 0.28) !important;
 }
 button:has(#opencode-sandbox-lock-closed):hover,
 button[aria-label^="Sandbox active"]:hover,
 button[title^="Sandbox active"]:hover {
-  background-color: rgba(34, 197, 94, 0.22) !important;
+  background-color: rgba(63, 143, 91, 0.20) !important;
 }
 button:has(#opencode-sandbox-lock-open),
 button:has(#opencode-sandbox-lock-open) *,
@@ -218,18 +218,18 @@ button[aria-label^="Sandbox disabled"],
 button[aria-label^="Sandbox disabled"] *,
 button[title^="Sandbox disabled"],
 button[title^="Sandbox disabled"] * {
-  color: #ef4444 !important;
+  color: #b94a48 !important;
 }
 button:has(#opencode-sandbox-lock-open),
 button[aria-label^="Sandbox disabled"],
 button[title^="Sandbox disabled"] {
-  background-color: rgba(239, 68, 68, 0.14) !important;
-  border-color: rgba(239, 68, 68, 0.35) !important;
+  background-color: rgba(185, 74, 72, 0.12) !important;
+  border-color: rgba(185, 74, 72, 0.28) !important;
 }
 button:has(#opencode-sandbox-lock-open):hover,
 button[aria-label^="Sandbox disabled"]:hover,
 button[title^="Sandbox disabled"]:hover {
-  background-color: rgba(239, 68, 68, 0.22) !important;
+  background-color: rgba(185, 74, 72, 0.20) !important;
 }
 `;
 
@@ -241,9 +241,7 @@ export default Plugin.define({
   setup(ctx) {
     const [status, setStatus] = createSignal<SandboxStatusPayload>(DEFAULT_STATUS);
     const [busy, setBusy] = createSignal(false);
-    const [settingsScope, setSettingsScope] = createSignal<"project" | "global">("global");
-    const activeSettings = () =>
-      settingsScope() === "global" ? status().globalSettings : status().settings;
+    const activeSettings = () => status().globalSettings;
 
     const preStyle = {
       "white-space": "pre-wrap" as const,
@@ -317,7 +315,7 @@ export default Plugin.define({
     const updateSettings = (patch: Record<string, unknown>) =>
       runAction("save sandbox settings", async () => {
         await ctx.client.rpc(SandboxRpc).updateSettings({
-          scope: settingsScope(),
+          scope: "global",
           ...patch,
         });
         await refreshStatus();
@@ -632,23 +630,6 @@ export default Plugin.define({
         >
           <ctx.ui.SettingsSection title="Runtime">
             <ctx.ui.SettingsRow
-              title="Save settings changes to"
-              description="Target config file updated when toggling settings below."
-            >
-              <ctx.ui.Select
-                label="Save settings changes to"
-                options={[
-                  { value: "global", label: "Global (~/.config/opencode/sandbox.json)" },
-                  { value: "project", label: "Project (.opencode/sandbox.json)" },
-                ]}
-                value={settingsScope()}
-                disabled={busy()}
-                onChange={(value: string) => {
-                  if (value === "project" || value === "global") setSettingsScope(value);
-                }}
-              />
-            </ctx.ui.SettingsRow>
-            <ctx.ui.SettingsRow
               title="Enable sandbox"
               description="Enforce filesystem and network policies for tools and shell commands."
             >
@@ -693,12 +674,11 @@ export default Plugin.define({
                 options={[
                   { value: "session", label: "Session only" },
                   { value: "global", label: "Global (~/.config/opencode/sandbox.json)" },
-                  { value: "project", label: "Project (.opencode/sandbox.json)" },
                 ]}
                 value={activeSettings().persistAlwaysTo}
                 disabled={busy()}
                 onChange={(value: string) => {
-                  if (value === "project" || value === "global" || value === "session") {
+                  if (value === "global" || value === "session") {
                     void updateSettings({ persistAlwaysTo: value });
                   }
                 }}

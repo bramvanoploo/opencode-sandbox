@@ -367,6 +367,18 @@ test("gui plugin registers ComposerPill, TitlebarItem, SettingsPage, Commands, a
   assert.equal(settingsPage.id, "opencode-sandbox");
   const settingsNode = settingsPage.render();
   assert.ok(settingsNode);
+  assert.equal(
+    h.renderedComponents.some((c) => c.props?.label === "Save settings changes to"),
+    false,
+  );
+  const persistSelect = h.renderedComponents.find(
+    (c) => c.props?.label === "Persist Allow always to",
+  );
+  assert.ok(persistSelect);
+  assert.deepEqual(
+    persistSelect.props.options.map((o: { value: string }) => o.value),
+    ["session", "global"],
+  );
 
   const netSwitch = h.renderedComponents.find(
     (c) => c.props?.label === "Enable network sandbox",

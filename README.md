@@ -84,3 +84,7 @@ Then add `/path/to/opencode-sandbox` to `"plugins"` in your `opencode.json`.
 - **Original plugin:** [`pi-sandbox`](https://github.com/carderne/pi-sandbox) ([Pi package page](https://pi.dev/packages/pi-sandbox)) by **Chris Arderne** (`@carderne`), MIT License.
 - **OS sandbox runtime:** [`@carderne/sandbox-runtime`](https://www.npmjs.com/package/@carderne/sandbox-runtime) by **Chris Arderne**, forked from [`anthropic-experimental/sandbox-runtime`](https://github.com/anthropic-experimental/sandbox-runtime).
 - **Original Pi sandbox foundation:** [`badlogic/pi-mono`](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/examples/extensions/sandbox/index.ts) by **Mario Zechner**, MIT License.
+
+## License
+
+[MIT](./LICENSE)
