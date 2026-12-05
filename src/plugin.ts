@@ -1,4 +1,5 @@
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { createSandboxManager, type ISandboxManager } from "@carderne/sandbox-runtime";
 import { Plugin } from "@opencode/plugin";
 import type { Context as PluginContext } from "@opencode/plugin/promise/plugin";
@@ -7,6 +8,7 @@ import type { RpcRegistration } from "@opencode/plugin/promise/rpc";
 import {
   DEFAULT_CONFIG,
   getConfigPaths,
+  hasProjectIgnoredSetting,
   loadConfig,
   mergeConfigLayers,
   parseAllowedPorts,
@@ -29,7 +31,7 @@ import {
   type SandboxHooksRuntime,
 } from "./hooks.js";
 import { PermissionCoordinator } from "./permissions.js";
-import { canonicalizePath, domainIsAllowed } from "./policy.js";
+import { canonicalizePath, domainIsAllowed, findMalformedGlobPatterns } from "./policy.js";
 import { isRecord, SandboxRpc } from "./rpc.js";
 import {
   clearSessionAllowances,
@@ -111,7 +113,10 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
       const sessionCwds = new Map<string, string>();
       let rpcRegistration: RpcRegistration<typeof SandboxRpc> | undefined;
 
-      const getConfig = (): SandboxConfig => loadConfig(defaultCwd, pluginOptions);
+      const ignoredSafetyOverrides: string[] = [];
+      const configIssues: string[] = [];
+      const getConfig = (): SandboxConfig =>
+        loadConfig(defaultCwd, pluginOptions, ignoredSafetyOverrides, configIssues);
       const getSessionCwd = (sessionID?: string): string =>
         (sessionID ? sessionCwds.get(sessionID) : undefined) ?? defaultCwd;
 
@@ -246,6 +251,18 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
               if (globWarning) {
                 console.warn(`[opencode-sandbox] ${globWarning}`);
                 await runtime.emitNotify("warning", globWarning, "Sandbox");
+              }
+              const malformedGlobs = [
+                ...findMalformedGlobPatterns(config.filesystem?.denyWrite ?? [], defaultCwd),
+                ...findMalformedGlobPatterns(config.filesystem?.denyRead ?? [], defaultCwd),
+              ];
+              if (malformedGlobs.length > 0) {
+                const msg =
+                  `Malformed glob pattern(s) never match anything and protect nothing: ` +
+                  `${[...new Set(malformedGlobs)].join(", ")}. ` +
+                  `Check deny rules for typos such as an invalid character range like [z-a].`;
+                console.warn(`[opencode-sandbox] ${msg}`);
+                await runtime.emitNotify("warning", msg, "Sandbox");
               }
 
               return { ok: true, message: "Sandbox enabled" };
@@ -442,7 +459,15 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
             return { ok: false, message: msg };
           }
           const paths = getConfigPaths(defaultCwd);
-          const targetPath = scope === "global" ? paths.globalPath : paths.projectPath;
+          let targetPath = scope === "global" ? paths.globalPath : paths.projectPath;
+          let effectiveScope = scope;
+          // Settings the project layer ignores on load (see
+          // PROJECT_IGNORED_SETTINGS in config.ts) would save silently to
+          // nowhere: persist globally instead.
+          if (scope === "project" && hasProjectIgnoredSetting(data)) {
+            targetPath = paths.globalPath;
+            effectiveScope = "global";
+          }
           try {
             updateConfigSettings(targetPath, {
               enabled,
@@ -475,7 +500,7 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
             } else {
               refreshSandbox(getConfig());
             }
-            const msg = `Saved sandbox settings to ${scope} config`;
+            const msg = `Saved sandbox settings to ${effectiveScope} config`;
             await runtime.emitNotify("info", msg, "Sandbox");
             return { ok: true, message: msg };
           } catch (error) {
@@ -483,6 +508,29 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
             await runtime.emitNotify("error", msg, "Sandbox");
             return { ok: false, message: msg };
           }
+        },
+        createProjectConfig: async () => {
+          const paths = getConfigPaths(defaultCwd);
+          if (existsSync(paths.projectPath)) {
+            return {
+              path: paths.projectPath,
+              created: false,
+              failed: false,
+              message: "Project sandbox.json already exists.",
+            };
+          }
+          try {
+            mkdirSync(dirname(paths.projectPath), { recursive: true });
+            // Empty starter config: every setting falls back to its default.
+            writeFileSync(paths.projectPath, "{}\n", "utf-8");
+          } catch (error) {
+            const msg = `Failed to create project sandbox.json: ${error instanceof Error ? error.message : String(error)}`;
+            await runtime.emitNotify("error", msg, "Sandbox");
+            return { path: paths.projectPath, created: false, failed: true, message: msg };
+          }
+          const msg = "Created project sandbox.json.";
+          await runtime.emitNotify("info", msg, "Sandbox");
+          return { path: paths.projectPath, created: true, failed: false, message: msg };
         },
       });
 
@@ -503,6 +551,20 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
         console.info("[opencode-sandbox] Sandbox disabled via config");
       } else {
         await runtime.enableSandbox(true);
+      }
+
+      if (ignoredSafetyOverrides.length > 0) {
+        const msg =
+          `Sandbox config cannot weaken these protections (ignored): ` +
+          `${ignoredSafetyOverrides.join(", ")}. ` +
+          `Set them in the global sandbox.json instead.`;
+        console.warn(`[opencode-sandbox] ${msg}`);
+        await runtime.emitNotify("warning", msg, "Sandbox");
+      }
+
+      for (const issue of configIssues) {
+        console.warn(`[opencode-sandbox] ${issue}`);
+        await runtime.emitNotify("warning", issue, "Sandbox");
       }
 
       return async () => {

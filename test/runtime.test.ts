@@ -76,6 +76,27 @@ test("buildRuntimeConfig separates network disabled and propagates allowWrite to
   assert.ok(cfg.filesystem?.allowWrite?.includes("/opt/w"));
 });
 
+test("buildRuntimeConfig defaults enableWeakerNetworkIsolation to false (strong isolation)", () => {
+  const allowances = { domains: [], readPaths: [], writePaths: [] };
+  const cfg = buildRuntimeConfig({
+    config: DEFAULT_CONFIG,
+    allowances,
+    platform: "linux",
+    baseCwd: "/workspace",
+    extraDomains: [],
+  });
+  assert.equal(cfg.enableWeakerNetworkIsolation, false);
+
+  const optedIn = buildRuntimeConfig({
+    config: { ...DEFAULT_CONFIG, enableWeakerNetworkIsolation: true },
+    allowances,
+    platform: "linux",
+    baseCwd: "/workspace",
+    extraDomains: [],
+  });
+  assert.equal(optedIn.enableWeakerNetworkIsolation, true);
+});
+
 test("resolveAllowances merges config, session allowances, and once domains", () => {
   const effective = resolveAllowances(
     {
@@ -135,7 +156,12 @@ test("warnings and formatting helpers reflect config state", () => {
       "linux",
     )?.includes("build/*.log"),
   );
-  assert.equal(getLinuxUnenforcedGlobsWarning(DEFAULT_CONFIG, "linux"), undefined);
+  // Stock installs warn too: the built-in denyWrite globs are unenforced on
+  // Linux and must not be hidden.
+  const stockWarning = getLinuxUnenforcedGlobsWarning(DEFAULT_CONFIG, "linux");
+  assert.ok(stockWarning?.includes(".env.*"));
+  assert.ok(stockWarning?.includes("*.pem"));
+  assert.ok(stockWarning?.includes("*.key"));
   assert.equal(formatSandboxStatus(DEFAULT_CONFIG, false), "Sandbox: disabled");
   assert.ok(formatSandboxStatus(DEFAULT_CONFIG, true).startsWith("Sandbox: "));
 

@@ -12,6 +12,7 @@ import {
   domainIsAllowed,
   extractDomainsFromCommand,
   extractPatchTargets,
+  findMalformedGlobPatterns,
   matchesPattern,
 } from "../src/policy.js";
 
@@ -204,4 +205,13 @@ test("globToRegExp handles malformed character ranges and cache eviction cleanly
   for (let i = 0; i < 520; i++) {
     assert.equal(matchesPattern(`/proj/file-${i}.ts`, [`/proj/file-${i}.*`], "/proj"), true);
   }
+});
+
+test("findMalformedGlobPatterns flags only the patterns that fail to compile", () => {
+  assert.deepEqual(
+    findMalformedGlobPatterns(["/proj/[z-a]*.txt", "/proj/ok/*.ts", "secrets/literal"], "/proj"),
+    ["/proj/[z-a]*.txt"],
+  );
+  // Patterns without a glob star are literal paths, never "malformed".
+  assert.deepEqual(findMalformedGlobPatterns(["secrets/[z-a]"], "/proj"), []);
 });

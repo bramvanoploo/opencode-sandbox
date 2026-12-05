@@ -208,6 +208,20 @@ export const SandboxRpc = Rpc.define({
         additionalProperties: false,
       },
     },
+    createProjectConfig: {
+      input: { type: "object", additionalProperties: false },
+      output: {
+        type: "object",
+        properties: {
+          path: { type: "string" },
+          created: { type: "boolean" },
+          failed: { type: "boolean" },
+          message: { type: "string" },
+        },
+        required: ["path", "created", "failed", "message"],
+        additionalProperties: false,
+      },
+    },
   },
   events: {
     notify: {

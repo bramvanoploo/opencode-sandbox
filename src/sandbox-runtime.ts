@@ -153,7 +153,9 @@ export function buildRuntimeConfig({
     allowBrowserProcess: config.allowBrowserProcess,
     allowProcessSignals: config.allowProcessSignals,
     allowPty: config.allowPty,
-    enableWeakerNetworkIsolation: true,
+    // Opt-in only: the runtime's weaker mode re-exposes trustd/configd (a
+    // documented exfil vector); strong isolation is the safe default.
+    enableWeakerNetworkIsolation: config.enableWeakerNetworkIsolation ?? false,
     allowAppleEvents: config.allowAppleEvents,
   };
 }

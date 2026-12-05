@@ -261,10 +261,21 @@ export default Plugin.define({
       });
     };
 
+    // The server's default location can be home-based (Desktop); route RPCs to
+    // the mounted session's directory so paths and state resolve per project.
+    const rpcOptions = () => {
+      const directory = ctx.sessions.current()?.directory;
+      return directory ? { location: { directory } } : {};
+    };
+
     const refreshStatus = async (notifyOnError = false): Promise<void> => {
+      const requestedDirectory = ctx.sessions.current()?.directory;
       try {
-        const raw = await ctx.client.rpc(SandboxRpc).status({});
+        const raw = await ctx.client.rpc(SandboxRpc).status({}, rpcOptions());
         if (ctx.signal.aborted || !isRecord(raw)) return;
+        // Drop responses for a directory the session has already left, so a
+        // slow reply cannot overwrite the state of the project we switched to.
+        if (ctx.sessions.current()?.directory !== requestedDirectory) return;
         setStatus(parseStatusResponse(raw));
       } catch (error) {
         if (notifyOnError) showRpcError("read sandbox status", error);
@@ -285,7 +296,7 @@ export default Plugin.define({
 
     const toggleSandbox = () =>
       runAction("toggle sandbox", async () => {
-        const raw = await ctx.client.rpc(SandboxRpc).toggle({});
+        const raw = await ctx.client.rpc(SandboxRpc).toggle({}, rpcOptions());
         if (ctx.signal.aborted) return;
         const res = isRecord(raw) ? raw : {};
         setStatus((prev) => ({
@@ -298,7 +309,7 @@ export default Plugin.define({
     const toggleReadOnly = () =>
       runAction("toggle read-only mode", async () => {
         if (!status().enabled) return;
-        const raw = await ctx.client.rpc(SandboxRpc).setReadOnly({});
+        const raw = await ctx.client.rpc(SandboxRpc).setReadOnly({}, rpcOptions());
         if (ctx.signal.aborted) return;
         const res = isRecord(raw) ? raw : {};
         setStatus((prev) => ({ ...prev, readOnly: res.readOnly === true }));
@@ -306,7 +317,7 @@ export default Plugin.define({
 
     const resetSessionGrants = () =>
       runAction("clear session grants", async () => {
-        await ctx.client.rpc(SandboxRpc).resetSession({});
+        await ctx.client.rpc(SandboxRpc).resetSession({}, rpcOptions());
         if (!ctx.signal.aborted) {
           setStatus((prev) => ({ ...prev, sessionGrantCount: 0 }));
         }
@@ -314,12 +325,81 @@ export default Plugin.define({
 
     const updateSettings = (patch: Record<string, unknown>) =>
       runAction("save sandbox settings", async () => {
-        await ctx.client.rpc(SandboxRpc).updateSettings({
-          scope: "global",
-          ...patch,
-        });
+        await ctx.client.rpc(SandboxRpc).updateSettings(
+          {
+            scope: "global",
+            ...patch,
+          },
+          rpcOptions(),
+        );
         await refreshStatus();
       });
+
+    const openProjectConfig = () => {
+      const current = status();
+      const session = ctx.sessions.current();
+      const href =
+        current.projectPath ||
+        (session?.directory
+          ? `${session.directory}/.opencode/sandbox.json`
+          : "");
+      if (!href) return;
+      const open = () => ctx.links.open({ href, session, exact: true });
+      if (current.projectConfigExists) {
+        open();
+        return;
+      }
+      ctx.dialogs.open((dialog) => (
+        <ctx.ui.Dialog
+          title="Create project sandbox.json?"
+          description="This project has no sandbox.json yet. Create an empty one?"
+          footer={
+            <div style={{ display: "flex", gap: "8px", "flex-wrap": "wrap" }}>
+              <ctx.ui.Button
+                variant="contrast"
+                disabled={busy()}
+                onClick={() => {
+                  void runAction("create project sandbox.json", async () => {
+                    const raw = await ctx.client
+                      .rpc(SandboxRpc)
+                      .createProjectConfig({}, rpcOptions());
+                    if (ctx.signal.aborted) return;
+                    const res = isRecord(raw) ? raw : {};
+                    dialog.close();
+                    // A failed write leaves no file to open; the server's
+                    // error notify already surfaced the failure as a toast.
+                    if (res.failed !== true) open();
+                    await refreshStatus();
+                    if (res.created === false && res.failed !== true) {
+                      ctx.toast.show({
+                        title: "Sandbox",
+                        description:
+                          typeof res.message === "string"
+                            ? res.message
+                            : "Project sandbox.json already exists.",
+                      });
+                    }
+                  });
+                }}
+              >
+                Create & open
+              </ctx.ui.Button>
+              <ctx.ui.Button variant="ghost" onClick={dialog.close}>
+                Cancel
+              </ctx.ui.Button>
+            </div>
+          }
+        >
+          <div style={{ display: "flex", "flex-direction": "column", gap: "12px" }}>
+            <div>
+              An empty config keeps sandbox settings for this project only;
+              every setting falls back to its default until you change it.
+            </div>
+            <pre style={preStyle}>{href}</pre>
+          </div>
+        </ctx.ui.Dialog>
+      ));
+    };
 
     const PolicyListEditor = (props: {
       title: string;
@@ -514,6 +594,9 @@ export default Plugin.define({
     // Refresh sandbox state whenever the active workspace directory changes.
     createEffect(() => {
       void ctx.sessions.current()?.directory;
+      // Reset first so a click while the refetch is in flight cannot act on
+      // the previous project's paths or existence state.
+      setStatus(DEFAULT_STATUS);
       void refreshStatus();
     });
 
@@ -579,7 +662,7 @@ export default Plugin.define({
                     id: "open-project",
                     label: "Open project sandbox.json",
                     icon: "file-document" as const,
-                    run: () => ctx.links.open({ href: projectHref, session, exact: true }),
+                    run: () => openProjectConfig(),
                   },
                 ]
               : []),
@@ -887,10 +970,10 @@ export default Plugin.define({
               description={`Project: ${status().projectPath || ".opencode/sandbox.json"}`}
             >
               <div style={{ display: "flex", gap: "8px" }}>
-                {status().projectPath ? (
+                {status().projectPath || ctx.sessions.current()?.directory ? (
                   <ctx.ui.Button
                     variant="neutral"
-                    onClick={() => ctx.links.open({ href: status().projectPath, exact: true })}
+                    onClick={() => openProjectConfig()}
                   >
                     Open project
                   </ctx.ui.Button>

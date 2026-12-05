@@ -74,7 +74,7 @@ Then add `/path/to/opencode-sandbox` to `"plugins"` in your `opencode.json`.
 
 ## Documentation
 
-- [Configuration](./documentation/configuration.md) — global/project `sandbox.json`, JSONC support, and default allow/deny rules
+- [Configuration](./documentation/configuration.md) — global/project `sandbox.json`, JSONC support, and default allow/deny rules. A project-level config (for example from a cloned repository) can widen allowances but can never weaken containment — containment keys set in a project config are ignored with a startup warning.
 - [Native Permission Prompts & Audit Log](./documentation/permissions.md) — `once` / `always` / `reject` prompts, rule persistence, and recent access log
 - [Commands, Shortcuts, Desktop UI & Tools](./documentation/commands-and-ui.md) — slash commands, `Alt+S`, OpenCode Desktop pill/dialog/settings, and agent tools
 - [Differences from `pi-sandbox`](./documentation/pi-sandbox-differences.md) — OpenCode-specific adaptations

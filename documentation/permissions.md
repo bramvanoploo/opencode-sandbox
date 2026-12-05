@@ -2,6 +2,8 @@
 
 ## How Accesses Are Evaluated
 
+The same checks apply to calls nested inside the `batch` tool: batched policy tools (read, write, edit, shell, webfetch, ...) are checked exactly like direct calls, and a nested tool the sandbox cannot verify is blocked with a note to call it directly.
+
 When a tool attempts a read, write, or network domain access:
 - **Explicit denies** (`denyRead` more specific than `allowRead`, `denyWrite`, `deniedDomains`, or active **read-only mode**) are blocked immediately without prompting.
 - **Allow-listed targets** (`allowRead`, `allowWrite`, `allowedDomains`) proceed without prompting.

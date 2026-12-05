@@ -7,6 +7,7 @@ const Module = require("node:module");
 
 function loadGuiPlugin() {
   const renderedComponents: Array<{ comp: unknown; props: Record<string, any> }> = [];
+  const effectRuns: Array<() => void> = [];
   const originalLoad = Module._load;
   const ComposerPillToken = { kind: "registry", id: "composer.pill" };
   const TitlebarItemToken = { kind: "registry", id: "titlebar.item" };
@@ -43,6 +44,7 @@ function loadGuiPlugin() {
         },
         createEffect(fn: () => void) {
           fn();
+          effectRuns.push(fn);
         },
         For(props: { each?: unknown[]; children: (item: unknown) => unknown }) {
           return (props.each ?? []).map(props.children);
@@ -86,6 +88,7 @@ function loadGuiPlugin() {
     return {
       plugin: mod.default ?? mod,
       renderedComponents,
+      effectRuns,
       tokens: { ComposerPillToken, TitlebarItemToken, CommandToken, SettingsPageToken },
     };
   } finally {
@@ -100,15 +103,20 @@ function createGuiHarness(
     initialSessionGrants?: number;
     throwOnToggle?: boolean;
     throwOnStatus?: boolean;
+    projectConfigExists?: boolean;
+    holdStatus?: boolean;
+    failCreate?: boolean;
   } = {},
 ) {
-  const { plugin, renderedComponents, tokens } = loadGuiPlugin();
+  const { plugin, renderedComponents, effectRuns, tokens } = loadGuiPlugin();
   let enabled = opts.initialEnabled ?? true;
   let readOnly = false;
   let sessionGrantCount = opts.initialSessionGrants ?? 0;
   let persistAlwaysTo: "project" | "global" | "session" = "session";
   let sandboxUserShell = true;
+  let projectConfigExists = opts.projectConfigExists ?? true;
   let statusCalls = 0;
+  const rpcCalls: Array<{ method: string; options?: any }> = [];
   let closedDialogs = 0;
   const toasts: any[] = [];
   const dialogs: any[] = [];
@@ -117,6 +125,16 @@ function createGuiHarness(
   const additions = new Map<unknown, any[]>();
   const notifyListeners: Array<(ev: any) => void> = [];
   let unsubscribed = false;
+  // holdStatus: status RPC calls park until releaseStatus(), so a test can
+  // switch projects mid-flight and check the stale response is dropped.
+  let statusHold: { promise: Promise<void>; release: () => void } | undefined;
+  if (opts.holdStatus) {
+    let release!: () => void;
+    const promise = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    statusHold = { promise, release };
+  }
 
   const session = opts.directory ? { directory: opts.directory } : undefined;
   const ctx = {
@@ -175,9 +193,13 @@ function createGuiHarness(
     },
     client: {
       rpc: () => ({
-        status: async () => {
+        status: async (_input?: unknown, options?: unknown) => {
+          rpcCalls.push({ method: "status", options });
           statusCalls++;
           if (opts.throwOnStatus) throw new Error("status unreachable");
+          if (statusHold) await statusHold.promise;
+          const directory = (options as { location?: { directory?: string } } | undefined)
+            ?.location?.directory;
           const snapshot = {
             enabled,
             sandboxUserShell,
@@ -206,9 +228,11 @@ function createGuiHarness(
             initialized: enabled,
             readOnly,
             sessionGrantCount,
-            projectPath: "/proj-a/.opencode/sandbox.json",
+            projectPath: directory
+              ? `${directory}/.opencode/sandbox.json`
+              : "/proj-a/.opencode/sandbox.json",
             globalPath: "/home/user/.config/opencode/sandbox.json",
-            projectConfigExists: true,
+            projectConfigExists,
             globalConfigExists: true,
             summary: enabled ? "Sandbox active" : "Sandbox disabled",
             details: "Detailed rules",
@@ -225,7 +249,8 @@ function createGuiHarness(
             globalSettings: snapshot,
           };
         },
-        toggle: async () => {
+        toggle: async (_input?: unknown, options?: unknown) => {
+          rpcCalls.push({ method: "toggle", options });
           if (opts.throwOnToggle) throw new Error("rpc offline");
           enabled = !enabled;
           if (!enabled) readOnly = false;
@@ -234,20 +259,44 @@ function createGuiHarness(
             message: enabled ? "Sandbox enabled" : "Sandbox disabled",
           };
         },
-        setReadOnly: async (input?: { readOnly?: boolean }) => {
+        setReadOnly: async (input?: { readOnly?: boolean }, options?: unknown) => {
+          rpcCalls.push({ method: "setReadOnly", options });
           readOnly = typeof input?.readOnly === "boolean" ? input.readOnly : !readOnly;
           return { readOnly, message: readOnly ? "Read-only on" : "Read-only off" };
         },
-        resetSession: async () => {
+        resetSession: async (_input?: unknown, options?: unknown) => {
+          rpcCalls.push({ method: "resetSession", options });
           const cleared = sessionGrantCount;
           sessionGrantCount = 0;
           return { cleared, message: `Cleared ${cleared}` };
         },
-        updateSettings: async (patch: any) => {
+        updateSettings: async (patch: any, options?: unknown) => {
+          rpcCalls.push({ method: "updateSettings", options });
           if (typeof patch?.enabled === "boolean") enabled = patch.enabled;
           if (typeof patch?.sandboxUserShell === "boolean") sandboxUserShell = patch.sandboxUserShell;
           if (patch?.persistAlwaysTo) persistAlwaysTo = patch.persistAlwaysTo;
           return { ok: true, message: "Saved" };
+        },
+        createProjectConfig: async (_input?: unknown, options?: unknown) => {
+          rpcCalls.push({ method: "createProjectConfig", options });
+          if (opts.failCreate) {
+            return {
+              path: "/proj-a/.opencode/sandbox.json",
+              created: false,
+              failed: true,
+              message: "Failed to create project sandbox.json: read-only file system",
+            };
+          }
+          const existed = projectConfigExists;
+          projectConfigExists = true;
+          return {
+            path: "/proj-a/.opencode/sandbox.json",
+            created: !existed,
+            failed: false,
+            message: existed
+              ? "Project sandbox.json already exists."
+              : "Created project sandbox.json.",
+          };
         },
         events: {
           on: (name: string, cb: (ev: any) => void) => {
@@ -286,11 +335,19 @@ function createGuiHarness(
     toasts,
     dialogs,
     renderedComponents,
+    rpcCalls,
     openedLinks,
     openedSettings,
     getStatusCalls: () => statusCalls,
     getClosedDialogs: () => closedDialogs,
     isUnsubscribed: () => unsubscribed,
+    setSessionDirectory: (directory: string) => {
+      if (session) session.directory = directory;
+    },
+    rerunEffects: () => {
+      for (const run of effectRuns) run();
+    },
+    releaseStatus: () => statusHold?.release(),
   };
 }
 
@@ -406,8 +463,24 @@ test("gui plugin registers ComposerPill, TitlebarItem, SettingsPage, Commands, a
   assert.equal(h.toasts.at(-1).variant, "error");
   assert.ok(h.toasts.at(-1).description.includes("Invalid port"));
 
+  // Every RPC call routed to the mounted session's directory, never the
+  // server's default (home-based) location.
+  assert.ok(h.rpcCalls.length >= 5);
+  for (const call of h.rpcCalls) {
+    assert.deepEqual(call.options, { location: { directory: "/proj-a" } }, `method ${call.method}`);
+  }
+
   cleanup();
   assert.equal(h.isUnsubscribed(), true);
+});
+
+test("gui plugin omits RPC location options when no session is mounted", async () => {
+  const h = createGuiHarness({});
+  await h.start();
+  assert.ok(h.rpcCalls.length >= 1);
+  for (const call of h.rpcCalls) {
+    assert.equal(call.options?.location, undefined, `method ${call.method}`);
+  }
 });
 
 test("gui plugin filters notify events, uses error icon, and surfaces RPC errors", async () => {
@@ -437,4 +510,123 @@ test("gui plugin filters notify events, uses error icon, and surfaces RPC errors
   await new Promise((r) => setTimeout(r, 5));
   assert.equal(h.toasts.at(-1).variant, "error");
   assert.ok(h.toasts.at(-1).description.includes("Failed to read sandbox status"));
+});
+
+test("gui plugin asks before creating a missing project sandbox.json", async () => {
+  const h = createGuiHarness({ directory: "/proj-a", projectConfigExists: false });
+  await h.start();
+
+  const openProjectRow = () =>
+    h.getComposerPill().rows.find((r: any) => r.id === "open-project");
+  // Solid compiles the dialog footer into a lazy getter and the harness only
+  // touches children, so force the footer to build and scope lookups to the
+  // components this dialog added (earlier dialogs have identical footers).
+  const openAskDialog = async () => {
+    const before = h.renderedComponents.length;
+    openProjectRow()!.run();
+    await new Promise((r) => setTimeout(r, 5));
+    void h.dialogs.at(-1)!.props.footer;
+    return h.renderedComponents.slice(before);
+  };
+  const buttonIn = (scope: any[], text: string) =>
+    scope.find(
+      (c) => typeof c.props?.onClick === "function" && c.props.children === text,
+    );
+
+  // Missing project config: the row asks instead of opening the file.
+  const first = await openAskDialog();
+  assert.equal(h.dialogs.length, 1);
+  assert.equal(h.openedLinks.length, 0);
+  assert.equal(h.dialogs[0].props.title, "Create project sandbox.json?");
+
+  // Cancel closes the dialog without creating or opening anything.
+  buttonIn(first, "Cancel")!.props.onClick();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(h.getClosedDialogs(), 1);
+  assert.equal(h.openedLinks.length, 0);
+  assert.equal(
+    h.rpcCalls.some((c) => c.method === "createProjectConfig"),
+    false,
+  );
+
+  // Create & open creates the config via RPC, closes the dialog, opens the file.
+  const second = await openAskDialog();
+  assert.equal(h.dialogs.length, 2);
+  const createButton = buttonIn(second, "Create & open");
+  assert.ok(createButton);
+  createButton.props.onClick();
+  await new Promise((r) => setTimeout(r, 5));
+  const createCall = h.rpcCalls.find((c) => c.method === "createProjectConfig");
+  assert.ok(createCall);
+  assert.deepEqual(createCall.options, { location: { directory: "/proj-a" } });
+  assert.equal(h.getClosedDialogs(), 2);
+  assert.equal(h.openedLinks.length, 1);
+  assert.equal(h.openedLinks[0].href, "/proj-a/.opencode/sandbox.json");
+
+  // With the config now existing, the row opens it directly.
+  openProjectRow()!.run();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(h.dialogs.length, 2);
+  assert.equal(h.openedLinks.length, 2);
+});
+
+test("gui plugin drops stale status and re-prompts after switching projects", async () => {
+  const h = createGuiHarness({
+    directory: "/proj-a",
+    projectConfigExists: true,
+    holdStatus: true,
+  });
+  await h.start();
+
+  // Switch to another project while the first status fetch is still in flight.
+  h.setSessionDirectory("/proj-b");
+  h.rerunEffects();
+  await new Promise((r) => setTimeout(r, 5));
+
+  // The reset status prompts for /proj-b instead of opening the old project's
+  // file from the previous project's state.
+  const openProjectRow = () =>
+    h.getComposerPill().rows.find((r: any) => r.id === "open-project");
+  openProjectRow()!.run();
+  assert.equal(h.dialogs.length, 1);
+  assert.equal(h.openedLinks.length, 0);
+
+  // Let the in-flight responses land: the stale /proj-a reply must be dropped
+  // and the /proj-b reply applied.
+  h.releaseStatus();
+  await new Promise((r) => setTimeout(r, 5));
+
+  openProjectRow()!.run();
+  assert.equal(h.openedLinks.length, 1);
+  assert.equal(h.openedLinks[0].href, "/proj-b/.opencode/sandbox.json");
+  assert.equal(h.dialogs.length, 1);
+});
+
+test("gui plugin does not open the project config when creation fails", async () => {
+  const h = createGuiHarness({
+    directory: "/proj-a",
+    projectConfigExists: false,
+    failCreate: true,
+  });
+  await h.start();
+
+  const before = h.renderedComponents.length;
+  h.getComposerPill().rows.find((r: any) => r.id === "open-project")!.run();
+  await new Promise((r) => setTimeout(r, 5));
+  void h.dialogs.at(-1)!.props.footer;
+  const createButton = h.renderedComponents
+    .slice(before)
+    .find(
+      (c) => typeof c.props?.onClick === "function" && c.props.children === "Create & open",
+    );
+  assert.ok(createButton);
+  createButton.props.onClick();
+  await new Promise((r) => setTimeout(r, 5));
+
+  assert.ok(h.rpcCalls.some((c) => c.method === "createProjectConfig"));
+  // No file was written, so nothing opens; the server's error notify is the
+  // only feedback and the GUI must not duplicate it as a toast.
+  assert.equal(h.openedLinks.length, 0);
+  assert.equal(h.getClosedDialogs(), 1);
+  assert.equal(h.toasts.length, 0);
 });

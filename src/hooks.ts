@@ -32,6 +32,73 @@ export interface SandboxHooksRuntime {
 const READ_TOOLS = new Set(["read", "glob", "grep", "list"]);
 const WRITE_TOOLS = new Set(["write", "edit"]);
 const SHELL_TOOLS = new Set(["shell", "bash", "Bash"]);
+const PATCH_TOOLS = new Set(["patch", "apply_patch"]);
+// Built-ins the batch tool can run whose side effects the sandbox does not
+// police (session state, in-project LSP queries, provider-side search).
+// Anything nested in a batch outside these sets is denied or path/domain
+// checked — batch calls nested tools without re-firing execute.before.
+const BATCH_INERT_TOOLS = new Set([
+  "todowrite",
+  "question",
+  // OpenCode's no-op placeholder part for malformed tool calls.
+  "invalid",
+  "skill",
+  "lsp",
+  "websearch",
+  "subagent",
+  "sandbox_status",
+]);
+
+// Tools whose side effects the sandbox polices; anything else passes through.
+const POLICY_TOOLS = new Set([
+  "cd",
+  "webfetch",
+  ...READ_TOOLS,
+  ...WRITE_TOOLS,
+  ...SHELL_TOOLS,
+  ...PATCH_TOOLS,
+]);
+
+// shortcut: only guards the initial webfetch URL; a redirect from an allowed
+// host to a denied one is not re-checked, upgrade when the fetch is interceptable.
+function webfetchUrlTarget(
+  input: unknown,
+): { host: string; port: number } | undefined {
+  const raw =
+    input && typeof input === "object" ? (input as { url?: unknown }).url : undefined;
+  if (typeof raw !== "string" || raw.trim() === "") return undefined;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return undefined;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new ToolError({
+      message: `Sandbox: webfetch URL scheme "${url.protocol}" is blocked (only http and https are allowed).`,
+    });
+  }
+  const port = url.port !== "" ? Number(url.port) : url.protocol === "https:" ? 443 : 80;
+  return { host: url.hostname.replace(/\.+$/, "").toLowerCase(), port };
+}
+
+function dropQueuedToolShells(
+  queue: Array<{ id: string; cwd: string; command: string }>,
+  eventID: string,
+): void {
+  for (let i = queue.length - 1; i >= 0; i--) {
+    if (queue[i]!.id === eventID) queue.splice(i, 1);
+  }
+}
+
+/** The nested calls of a batch input, or [] when the input is malformed. */
+function batchToolCalls(input: unknown): unknown[] {
+  const raw =
+    input && typeof input === "object"
+      ? (input as { tool_calls?: unknown }).tool_calls
+      : undefined;
+  return Array.isArray(raw) ? raw : [];
+}
 
 function extractPathArg(input: unknown): string | undefined {
   if (!input || typeof input !== "object") return undefined;
@@ -244,13 +311,121 @@ export function registerCommands(ctx: PluginContext, rt: SandboxHooksRuntime) {
   });
 }
 
+/**
+ * Apply the sandbox policy for one tool call. Shared by the direct
+ * execute.before dispatch and the batch loop (nested calls do not re-fire
+ * execute.before), so both paths enforce identical rules. `batched` adapts
+ * the cd branch: a batched cd to another directory is rejected because the
+ * tracked working directory cannot follow it.
+ */
+async function enforceToolCall(
+  rt: SandboxHooksRuntime,
+  config: SandboxConfig,
+  toolName: string,
+  input: unknown,
+  sessionCwd: string,
+  meta: ToolCallMeta & { callID: string },
+  batched = false,
+): Promise<void> {
+  if (toolName === "cd") {
+    const rawPath = extractPathArg(input);
+    if (!rawPath) return;
+    const targetCwd = canonicalizePath(rawPath, sessionCwd);
+    if (batched) {
+      if (targetCwd !== sessionCwd) {
+        throw new ToolError({
+          message:
+            "Sandbox: batched `cd` to another directory is not supported; call `cd` directly so the working directory is tracked.",
+        });
+      }
+      return;
+    }
+    await rt.permissions.enforceReadPath(targetCwd, config, meta);
+    return;
+  }
+
+  if (SHELL_TOOLS.has(toolName)) {
+    const shellInput = input as { command?: unknown; cwd?: unknown } | undefined;
+    const command = typeof shellInput?.command === "string" ? shellInput.command : "";
+    const shellCwd =
+      typeof shellInput?.cwd === "string" && shellInput.cwd.trim() !== ""
+        ? canonicalizePath(shellInput.cwd, sessionCwd)
+        : sessionCwd;
+
+    try {
+      if (shellCwd !== rt.permissions.defaultCwd) {
+        await rt.permissions.enforceReadPath(shellCwd, config, meta);
+      }
+      await rt.permissions.enforceCommandDomains(command, config, meta);
+    } catch (error) {
+      await rt.permissions.releaseOnceDomains(meta.callID);
+      throw error;
+    }
+
+    rt.pendingToolShellQueue.push({ id: meta.callID, cwd: shellCwd, command });
+    return;
+  }
+
+  if (READ_TOOLS.has(toolName)) {
+    const rawPath = extractPathArg(input);
+    await rt.permissions.enforceReadPath(
+      canonicalizePath(rawPath ?? ".", sessionCwd),
+      config,
+      meta,
+    );
+    return;
+  }
+
+  if (WRITE_TOOLS.has(toolName)) {
+    const rawPath = extractPathArg(input);
+    if (!rawPath) return;
+    await rt.permissions.enforceWritePath(
+      canonicalizePath(rawPath, sessionCwd),
+      toolName === "edit",
+      config,
+      meta,
+    );
+    return;
+  }
+
+  if (toolName === "webfetch") {
+    const target = webfetchUrlTarget(input);
+    if (target) {
+      try {
+        await rt.permissions.enforceDomainAccess(target.host, target.port, config, meta);
+      } catch (error) {
+        await rt.permissions.releaseOnceDomains(meta.callID);
+        throw error;
+      }
+    }
+    return;
+  }
+
+  if (PATCH_TOOLS.has(toolName)) {
+    const patchText =
+      input && typeof input === "object"
+        ? (input as { patchText?: unknown }).patchText
+        : undefined;
+    if (typeof patchText !== "string") return;
+
+    for (const target of extractPatchTargets(patchText)) {
+      await rt.permissions.enforceWritePath(
+        canonicalizePath(target.path, sessionCwd),
+        target.needsRead,
+        config,
+        meta,
+      );
+    }
+  }
+}
+
 export async function registerExecutionHooks(ctx: PluginContext, rt: SandboxHooksRuntime) {
   const toolBeforeReg = await ctx.tool.hook("execute.before", async (event) => {
     if (!rt.isEnabled()) return;
     const config = rt.getConfig();
 
     const sessionCwd = rt.getSessionCwd(event.sessionID);
-    const meta: ToolCallMeta = {
+    const meta: ToolCallMeta & { callID: string } = {
       sessionID: event.sessionID,
       agent: event.agent,
       messageID: event.messageID,
@@ -258,72 +433,32 @@ export async function registerExecutionHooks(ctx: PluginContext, rt: SandboxHook
     };
     const toolName = event.tool;
 
-    if (toolName === "cd") {
-      const rawPath = extractPathArg(event.input);
-      if (!rawPath) return;
-      await rt.permissions.enforceReadPath(canonicalizePath(rawPath, sessionCwd), config, meta);
-      return;
-    }
-
-    if (SHELL_TOOLS.has(toolName)) {
-      const input = event.input as { command?: unknown; cwd?: unknown } | undefined;
-      const command = typeof input?.command === "string" ? input.command : "";
-      const shellCwd =
-        typeof input?.cwd === "string" && input.cwd.trim() !== ""
-          ? canonicalizePath(input.cwd, sessionCwd)
-          : sessionCwd;
-
+    if (toolName === "batch") {
+      // Nested calls bypass execute.before, so re-apply the same policy here.
+      const calls = batchToolCalls(event.input);
       try {
-        if (shellCwd !== rt.permissions.defaultCwd) {
-          await rt.permissions.enforceReadPath(shellCwd, config, meta);
+        for (const call of calls) {
+          if (!call || typeof call !== "object") continue;
+          const nested = call as { tool?: unknown; parameters?: unknown };
+          const name = typeof nested.tool === "string" ? nested.tool : "";
+          if (!name || BATCH_INERT_TOOLS.has(name)) continue;
+          if (!POLICY_TOOLS.has(name)) {
+            throw new ToolError({
+              message: `Sandbox: batched tool "${name}" is not recognized and cannot be verified; call it directly instead of inside batch.`,
+            });
+          }
+          await enforceToolCall(rt, config, name, nested.parameters, sessionCwd, meta, true);
         }
-        await rt.permissions.enforceCommandDomains(command, config, meta);
       } catch (error) {
+        dropQueuedToolShells(rt.pendingToolShellQueue, event.id);
         await rt.permissions.releaseOnceDomains(event.id);
         throw error;
       }
-
-      rt.pendingToolShellQueue.push({ id: event.id, cwd: shellCwd, command });
       return;
     }
 
-    if (READ_TOOLS.has(toolName)) {
-      const rawPath = extractPathArg(event.input);
-      await rt.permissions.enforceReadPath(
-        canonicalizePath(rawPath ?? ".", sessionCwd),
-        config,
-        meta,
-      );
-      return;
-    }
-
-    if (WRITE_TOOLS.has(toolName)) {
-      const rawPath = extractPathArg(event.input);
-      if (!rawPath) return;
-      await rt.permissions.enforceWritePath(
-        canonicalizePath(rawPath, sessionCwd),
-        toolName === "edit",
-        config,
-        meta,
-      );
-      return;
-    }
-
-    if (toolName === "patch" || toolName === "apply_patch") {
-      const patchText =
-        event.input && typeof event.input === "object"
-          ? (event.input as { patchText?: unknown }).patchText
-          : undefined;
-      if (typeof patchText !== "string") return;
-
-      for (const target of extractPatchTargets(patchText)) {
-        await rt.permissions.enforceWritePath(
-          canonicalizePath(target.path, sessionCwd),
-          target.needsRead,
-          config,
-          meta,
-        );
-      }
+    if (POLICY_TOOLS.has(toolName)) {
+      await enforceToolCall(rt, config, toolName, event.input, sessionCwd, meta);
     }
   });
 
@@ -348,11 +483,7 @@ export async function registerExecutionHooks(ctx: PluginContext, rt: SandboxHook
     }
 
     if (SHELL_TOOLS.has(event.tool)) {
-      for (let i = rt.pendingToolShellQueue.length - 1; i >= 0; i--) {
-        if (rt.pendingToolShellQueue[i]!.id === event.id) {
-          rt.pendingToolShellQueue.splice(i, 1);
-        }
-      }
+      dropQueuedToolShells(rt.pendingToolShellQueue, event.id);
       await rt.permissions.releaseOnceDomains(event.id);
       if (rt.isInitialized()) {
         rt.sandboxManager.cleanupAfterCommand();
@@ -367,6 +498,27 @@ export async function registerExecutionHooks(ctx: PluginContext, rt: SandboxHook
           });
         }
       }
+    }
+
+    if (event.tool === "batch" || event.tool === "webfetch") {
+      // Release "allow once" domain grants and any batched-shell queue markers
+      // keyed by this call, mirroring the shell tool path.
+      if (event.tool === "batch") {
+        dropQueuedToolShells(rt.pendingToolShellQueue, event.id);
+        // Nested shells never fire execute.after, but shell.hook wrapped them
+        // and each wrap bumps the runtime's cleanup counter; release one per
+        // nested shell or ghost-file cleanup stays deferred for the process.
+        let nestedShells = 0;
+        for (const call of batchToolCalls(event.input)) {
+          if (!call || typeof call !== "object") continue;
+          const nestedTool = (call as { tool?: unknown }).tool;
+          if (typeof nestedTool === "string" && SHELL_TOOLS.has(nestedTool)) nestedShells++;
+        }
+        if (rt.isInitialized()) {
+          for (let i = 0; i < nestedShells; i++) rt.sandboxManager.cleanupAfterCommand();
+        }
+      }
+      await rt.permissions.releaseOnceDomains(event.id);
     }
   });
 

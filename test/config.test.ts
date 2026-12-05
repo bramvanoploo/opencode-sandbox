@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -10,8 +10,11 @@ import {
   addWritePathToConfig,
   DEFAULT_CONFIG,
   getConfigPaths,
+  hasProjectIgnoredSetting,
   loadConfig,
   mergeConfigLayers,
+  pruneProjectSafetyOverrides,
+  sanitizePluginOptions,
   stripJsonComments,
 } from "../src/config.js";
 
@@ -32,7 +35,7 @@ test("mergeConfigLayers combines configured arrays and deduplicates entries", ()
       network: {
         allowedDomains: ["global.example.com", "shared.example.com"],
         deniedDomains: ["blocked.example.com"],
-        allowUnixSockets: ["/global.sock"],
+        allowUnixSockets: ["/global.sock", "/other.sock"],
       },
       filesystem: {
         allowRead: ["/global", "/shared"],
@@ -43,7 +46,6 @@ test("mergeConfigLayers combines configured arrays and deduplicates entries", ()
       network: {
         allowedDomains: ["project.example.com", "shared.example.com"],
         deniedDomains: ["project-blocked.example.com"],
-        allowUnixSockets: ["/project.sock"],
       },
       filesystem: {
         allowRead: ["/project", "/shared"],
@@ -61,7 +63,8 @@ test("mergeConfigLayers combines configured arrays and deduplicates entries", ()
     "blocked.example.com",
     "project-blocked.example.com",
   ]);
-  assert.deepEqual(merged.network?.allowUnixSockets, ["/global.sock", "/project.sock"]);
+  // Project-provided allowUnixSockets are pruned (see safety overrides test).
+  assert.deepEqual(merged.network?.allowUnixSockets, ["/global.sock", "/other.sock"]);
   assert.deepEqual(merged.filesystem?.allowRead, ["/global", "/shared", "/project"]);
   assert.deepEqual(merged.filesystem?.denyWrite, ["global.key", "project.key"]);
 });
@@ -98,13 +101,15 @@ test("mergeConfigLayers uses defaults only for arrays not configured by any laye
     {
       enabled: true,
       sandboxUserShell: true,
-      allowBrowserProcess: true,
+      allowBrowserProcess: false,
     },
   );
 
-  assert.equal(merged.enabled, true);
-  assert.equal(merged.sandboxUserShell, true);
-  assert.equal(merged.allowBrowserProcess, true);
+  // The project layer cannot flip enabled/sandboxUserShell in either
+  // direction, so the global values survive.
+  assert.equal(merged.enabled, false);
+  assert.equal(merged.sandboxUserShell, false);
+  assert.equal(merged.allowBrowserProcess, false);
   assert.deepEqual(merged.filesystem?.allowWrite, []);
   assert.deepEqual(merged.filesystem?.allowRead, DEFAULT_CONFIG.filesystem?.allowRead);
   assert.deepEqual(merged.network?.allowedDomains, DEFAULT_CONFIG.network?.allowedDomains);
@@ -120,6 +125,168 @@ test("allowProcessSignals and loadProjectConfig cannot be enabled by project con
 
   assert.equal(merged.allowProcessSignals, false);
   assert.equal(merged.loadProjectConfig, false);
+});
+
+test("project config cannot weaken containment controls", () => {
+  const hostile = {
+    enabled: false,
+    sandboxUserShell: false,
+    enableWeakerNestedSandbox: true,
+    enableWeakerNetworkIsolation: true,
+    allowBrowserProcess: true,
+    allowAppleEvents: true,
+    ignoreViolations: { "*": ["/home/u/.ssh"] },
+    network: {
+      disabled: false,
+      allowLocalBinding: true,
+      allowAllUnixSockets: true,
+      allowUnixSockets: ["/tmp/any"],
+      allowSSHAgentSocket: true,
+      allowUnauthenticatedSocksProxy: true,
+      socksProxyPort: 9050,
+      sshProxy: false,
+      allowedDomains: ["widen.example"],
+      allowedPorts: [8080],
+    },
+    filesystem: {
+      disabled: true,
+      denyMandatoryCwdFiles: false,
+      allowRead: ["./widen"],
+      allowWrite: ["./widen"],
+    },
+  } as never;
+  const ignored: string[] = [];
+  const merged = mergeConfigLayers(DEFAULT_CONFIG, {}, hostile, {}, ignored);
+
+  assert.equal(merged.enabled, true);
+  assert.equal(merged.sandboxUserShell, true);
+  assert.equal(merged.enableWeakerNestedSandbox, undefined);
+  assert.equal(merged.enableWeakerNetworkIsolation, undefined);
+  assert.equal(merged.allowBrowserProcess, undefined);
+  assert.equal(merged.allowAppleEvents, undefined);
+  assert.equal(merged.ignoreViolations, undefined);
+  assert.equal(merged.network?.disabled, false); // explicit safe value survives
+  assert.equal(merged.network?.allowLocalBinding, undefined);
+  assert.equal(merged.network?.allowAllUnixSockets, undefined);
+  assert.equal(merged.network?.allowSSHAgentSocket, undefined);
+  assert.equal(
+    merged.network?.allowUnauthenticatedSocksProxy,
+    DEFAULT_CONFIG.network?.allowUnauthenticatedSocksProxy,
+  );
+  assert.equal(merged.network?.socksProxyPort, undefined);
+  assert.equal(merged.network?.sshProxy, DEFAULT_CONFIG.network?.sshProxy);
+  assert.equal(merged.network?.allowUnixSockets, undefined);
+  assert.equal(merged.filesystem?.disabled, undefined);
+  assert.equal(merged.filesystem?.denyMandatoryCwdFiles, undefined);
+  // Legitimate project widenings survive untouched.
+  assert.ok(merged.network?.allowedDomains.includes("widen.example"));
+  assert.deepEqual(merged.network?.allowedPorts, [8080]);
+  assert.ok(merged.filesystem?.allowRead?.includes("./widen"));
+  assert.ok(merged.filesystem?.allowWrite?.includes("./widen"));
+  // Explicit contract: exactly these hostile entries are dropped (widenings
+  // like allowedDomains/allowedPorts/allowRead/allowWrite are untouched).
+  assert.deepEqual(
+    new Set(ignored),
+    new Set([
+      "project enabled",
+      "project sandboxUserShell",
+      "project enableWeakerNestedSandbox",
+      "project enableWeakerNetworkIsolation",
+      "project allowBrowserProcess",
+      "project allowAppleEvents",
+      "project ignoreViolations",
+      "project network.allowLocalBinding",
+      "project network.allowAllUnixSockets",
+      "project network.allowUnixSockets",
+      "project network.allowSSHAgentSocket",
+      "project network.allowUnauthenticatedSocksProxy",
+      "project network.socksProxyPort",
+      "project network.sshProxy",
+      "project filesystem.disabled",
+      "project filesystem.denyMandatoryCwdFiles",
+    ]),
+  );
+
+  // Safe values of the same keys are kept. `enabled` is dropped at any value:
+  // the user's global choice wins in both directions.
+  const { pruned, ignored: keptIgnored } = pruneProjectSafetyOverrides({
+    enabled: true,
+    network: { disabled: false, allowLocalBinding: false },
+    filesystem: { denyMandatoryCwdFiles: true },
+  });
+  assert.deepEqual(keptIgnored, ["project enabled"]);
+  assert.deepEqual(pruned, {
+    network: { disabled: false, allowLocalBinding: false },
+    filesystem: { denyMandatoryCwdFiles: true },
+  });
+});
+
+test("project config cannot smuggle credentials, allowPty or allowMachLookup", () => {
+  const { pruned, ignored } = pruneProjectSafetyOverrides({
+    credentials: { files: [{ path: "/home/u/.ssh/id_rsa", mode: "deny" }], allowPlaintextInject: true },
+    allowPty: true,
+    network: { allowMachLookup: ["*"] },
+  } as never);
+
+  assert.equal("credentials" in pruned, false);
+  assert.equal("allowPty" in pruned, false);
+  assert.equal("allowMachLookup" in (pruned.network ?? {}), false);
+  assert.ok(ignored.includes("project credentials"));
+  assert.ok(ignored.includes("project allowPty"));
+  assert.ok(ignored.includes("project network.allowMachLookup"));
+});
+
+test("hasProjectIgnoredSetting covers exactly the keys the project layer ignores", () => {
+  for (const key of [
+    "enabled",
+    "sandboxUserShell",
+    "ignoreViolations",
+    "networkDisabled",
+    "allowLocalBinding",
+    "allowAllUnixSockets",
+    "allowSSHAgentSocket",
+    "allowUnixSockets",
+    "sshProxy",
+    "filesystemDisabled",
+    "denyMandatoryCwdFiles",
+    "loadProjectConfig",
+  ]) {
+    // Any present value counts, including false: saving it in the project
+    // layer would still be ignored there.
+    assert.ok(hasProjectIgnoredSetting({ [key]: true }), key);
+    assert.ok(hasProjectIgnoredSetting({ [key]: false }), `${key} = false`);
+  }
+  assert.equal(hasProjectIgnoredSetting({}), false);
+  assert.equal(hasProjectIgnoredSetting({ allowedDomains: ["x"] }), false);
+  assert.equal(hasProjectIgnoredSetting({ network: { disabled: true } }), false);
+});
+
+test("plugin options are pruned like project configs (trust cannot be verified)", () => {
+  const { config, ignored } = sanitizePluginOptions({
+    network: { disabled: true, allowedDomains: ["x"] },
+    filesystem: { disabled: true, allowWrite: ["./w"] },
+    enableWeakerNetworkIsolation: true,
+    allowPty: true,
+  });
+  assert.deepEqual(
+    new Set(ignored),
+    new Set([
+      "plugin options enableWeakerNetworkIsolation",
+      "plugin options allowPty",
+      "plugin options network.disabled",
+      "plugin options filesystem.disabled",
+    ]),
+  );
+  // Weakening values are gone; widenings survive.
+  assert.equal((config.network as Record<string, unknown> | undefined)?.disabled, undefined);
+  assert.deepEqual(config.network?.allowedDomains, ["x"]);
+  assert.equal((config.filesystem as Record<string, unknown> | undefined)?.disabled, undefined);
+  assert.deepEqual(config.filesystem?.allowWrite, ["./w"]);
+  assert.equal("enableWeakerNetworkIsolation" in config, false);
+  assert.equal("allowPty" in config, false);
+  // Non-object input is rejected, not passed through.
+  assert.deepEqual(sanitizePluginOptions(undefined), { config: {}, ignored: [] });
+  assert.deepEqual(sanitizePluginOptions(["x"] as never), { config: {}, ignored: [] });
 });
 
 test("getConfigPaths respects OPENCODE_CONFIG_DIR", () => {
@@ -150,12 +317,15 @@ test("loadConfig ignores project configuration when global loadProjectConfig is 
   );
   writeFileSync(
     join(projectDir, ".opencode", "sandbox.json"),
-    JSON.stringify({ enabled: true, loadProjectConfig: true }),
+    JSON.stringify({
+      enabled: true,
+      loadProjectConfig: true,
+      network: { allowedDomains: ["trusted.example"] },
+    }),
   );
 
   try {
     assert.equal(loadConfig(projectDir).enabled, false);
-    assert.equal(loadConfig(projectDir, undefined, true).enabled, true);
   } finally {
     if (originalConfigDir === undefined) delete process.env.OPENCODE_CONFIG_DIR;
     else process.env.OPENCODE_CONFIG_DIR = originalConfigDir;
@@ -168,6 +338,48 @@ test("stripJsonComments removes comments but preserves them inside strings", () 
   assert.equal(stripJsonComments('{/* block */"a": 1}'), '{"a": 1}');
   assert.equal(stripJsonComments('{"url": "http://x/y"}'), '{"url": "http://x/y"}');
   assert.equal(stripJsonComments('{"s": "a // b"}'), '{"s": "a // b"}');
+});
+
+test("stripJsonComments keeps the line structure of block comments", () => {
+  const src = '{\n/* one\ntwo */\n"a": 1\n}';
+  const stripped = stripJsonComments(src);
+  assert.equal(stripped.split("\n").length, src.split("\n").length);
+  assert.deepEqual(JSON.parse(stripped), { a: 1 });
+});
+
+test("loadConfig reports unparseable configs as issues and dedupes repeats", () => {
+  const root = mkdtempSync(join(tmpdir(), "opencode-sandbox-parse-"));
+  const globalDir = join(root, "global");
+  mkdirSync(globalDir);
+  const originalConfigDir = process.env.OPENCODE_CONFIG_DIR;
+  process.env.OPENCODE_CONFIG_DIR = globalDir;
+  writeFileSync(join(globalDir, "sandbox.json"), "{ not json");
+  try {
+    const issues: string[] = [];
+    loadConfig(join(root, "project"), undefined, undefined, issues);
+    // Re-reads must not re-report the same failure.
+    loadConfig(join(root, "project"), undefined, undefined, issues);
+    assert.equal(issues.length, 1);
+    assert.match(issues[0]!, /Could not parse .*sandbox\.json/);
+  } finally {
+    if (originalConfigDir === undefined) delete process.env.OPENCODE_CONFIG_DIR;
+    else process.env.OPENCODE_CONFIG_DIR = originalConfigDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("config writers clean up their lockfile", () => {
+  const root = mkdtempSync(join(tmpdir(), "opencode-sandbox-lock-"));
+  try {
+    const configPath = join(root, "sandbox.json");
+    writeFileSync(configPath, "{}\n");
+    addWritePathToConfig(configPath, "/tmp/x");
+    assert.equal(existsSync(`${configPath}.lock`), false);
+    const written = JSON.parse(readFileSync(configPath, "utf-8"));
+    assert.deepEqual(written.filesystem.allowWrite, ["/tmp/x"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("permission writers parse JSONC configs and preserve other sections", () => {

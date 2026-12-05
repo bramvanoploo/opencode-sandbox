@@ -94,7 +94,7 @@ function delay(ms: number): Promise<undefined> {
 export function sandboxDenyError(
   noun: string,
   target: string,
-  ruleKey: "denyRead" | "denyWrite" | "deniedDomains",
+  ruleKey: "denyRead" | "denyWrite" | "deniedDomains" | "allowedPorts",
   defaultCwd: string,
 ): ToolError {
   const { projectPath, globalPath } = getConfigPaths(defaultCwd);
@@ -333,21 +333,21 @@ export class PermissionCoordinator {
   private async waitForPermissionReply(
     token: string,
     replyPromise: Promise<PermissionReplyValue>,
-  ): Promise<PermissionReplyValue | undefined> {
+  ): Promise<PermissionReplyValue | "timeout" | "not-asked"> {
     const immediate = this.replyByToken.get(token);
     if (immediate) return immediate;
 
     if (this.askedTokens.has(token)) {
-      return Promise.race([replyPromise, delay(1000)]);
+      return Promise.race([replyPromise, delay(1000).then(() => "timeout" as const)]);
     }
 
     const settled = await Promise.race([replyPromise, delay(0)]);
     if (settled) return settled;
 
     if (this.askedTokens.has(token)) {
-      return Promise.race([replyPromise, delay(1000)]);
+      return Promise.race([replyPromise, delay(1000).then(() => "timeout" as const)]);
     }
-    return undefined;
+    return "not-asked";
   }
 
   async assertSandboxPermission({
@@ -437,7 +437,18 @@ export class PermissionCoordinator {
         } else if (kind === "domain" && meta.callID) {
           await this.retainOnceDomain(meta.callID, target, latestConfig);
         }
-        this.recordAudit(kind, target, "once");
+        // The user's real reply (possibly "always") never reached us; make the
+        // downgrade to "once" visible in the audit log instead of silent.
+        this.recordAudit(
+          kind,
+          target,
+          "once",
+          reply === "timeout"
+            ? 'reply not observed within 1s; defaulted to "once"'
+            : reply === "not-asked"
+              ? 'no sandbox prompt observed; defaulted to "once"'
+              : undefined,
+        );
         result = "once";
       } finally {
         this.askedTokens.delete(token);
@@ -525,6 +536,31 @@ export class PermissionCoordinator {
       if (!domainIsAllowed(domain, this.effectiveAllowances(config).domains)) {
         await this.assertSandboxPermission({ kind: "domain", target: domain, meta });
       }
+    }
+  }
+
+  /** Policy for one already-parsed host (e.g. the URL of a `webfetch` call). */
+  async enforceDomainAccess(
+    domain: string,
+    port: number | undefined,
+    config: SandboxConfig,
+    meta: ToolCallMeta,
+  ): Promise<void> {
+    if (!this.isInitializedFn() || config.network?.disabled || !domain) return;
+    // Port parity with the sandbox ask callback: when allowedPorts is
+    // configured, only those ports are reachable — webfetch included.
+    const ports = config.network?.allowedPorts ?? [];
+    if (ports.length > 0 && (port === undefined || !ports.includes(port))) {
+      const target = `${domain}:${port ?? "unknown"}`;
+      this.recordDeniedNetwork(target, `port ${port ?? "unknown"} not in allowedPorts`);
+      throw sandboxDenyError("network", target, "allowedPorts", this.defaultCwd);
+    }
+    if (domainIsAllowed(domain, config.network?.deniedDomains ?? [])) {
+      this.recordAudit("domain", domain, "denied", "deniedDomains");
+      throw sandboxDenyError("network", domain, "deniedDomains", this.defaultCwd);
+    }
+    if (!domainIsAllowed(domain, this.effectiveAllowances(config).domains)) {
+      await this.assertSandboxPermission({ kind: "domain", target: domain, meta });
     }
   }
 

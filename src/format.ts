@@ -1,4 +1,4 @@
-import { DEFAULT_CONFIG, type SandboxConfig } from "./config.js";
+import { type SandboxConfig } from "./config.js";
 import { allowsAllDomains } from "./policy.js";
 import { isLinuxOrAndroid, type SessionAllowances } from "./sandbox-runtime.js";
 
@@ -16,20 +16,19 @@ const hasGlob = (p: string) => /[*?[\]]/.test(p);
 
 /**
  * Linux bwrap silently drops glob allowWrite/denyWrite entries (the runtime
- * only expands read globs). Warn once about user-supplied globs — the built-in
- * defaults are excluded so a stock install stays quiet.
+ * only expands read globs). Warn about every glob in effect, built-in
+ * defaults included: the stock denyWrite globs (.env.*, *.pem, *.key) are
+ * unenforced on Linux and must not be hidden from the user.
  */
 export function getLinuxUnenforcedGlobsWarning(
   config: SandboxConfig,
   platform: NodeJS.Platform = process.platform,
 ): string | undefined {
   if (!isLinuxOrAndroid(platform)) return undefined;
-  const userGlobs = (key: "allowWrite" | "denyWrite") => {
-    const defaults = new Set(DEFAULT_CONFIG.filesystem?.[key] ?? []);
-    return (config.filesystem?.[key] ?? []).filter((p) => hasGlob(p) && !defaults.has(p));
-  };
+  const globsFor = (key: "allowWrite" | "denyWrite") =>
+    (config.filesystem?.[key] ?? []).filter(hasGlob);
   const parts = (["allowWrite", "denyWrite"] as const)
-    .map((key) => ({ key, globs: userGlobs(key) }))
+    .map((key) => ({ key, globs: globsFor(key) }))
     .filter(({ globs }) => globs.length > 0)
     .map(({ key, globs }) => `filesystem.${key}: ${globs.join(", ")}`);
   if (parts.length === 0) return undefined;

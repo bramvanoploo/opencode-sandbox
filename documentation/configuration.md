@@ -4,7 +4,11 @@ Configuration is loaded from:
 - **Global:** `~/.config/opencode/sandbox.json` (respects `OPENCODE_CONFIG_DIR` or `XDG_CONFIG_HOME`)
 - **Project:** `.opencode/sandbox.json` (can be disabled globally by setting `"loadProjectConfig": false` in global config)
 
-JSONC comments (`//` and `/* ... */`) are supported. Scalar settings in the project config override global settings (except `allowProcessSignals` and `loadProjectConfig`, which are global-only). Path and domain arrays from global and project configs are combined and deduplicated.
+JSONC comments (`//` and `/* ... */`) are supported. Scalar settings in the project config override global settings (except `allowProcessSignals` and `loadProjectConfig`, which are global-only, and the containment keys listed below, whose weakening values the project config cannot set). Path and domain arrays from global and project configs are combined and deduplicated.
+
+A project config can never **weaken** containment: a cloned repository cannot switch the sandbox off or open it up. Containment keys like `filesystem.disabled: true`, `network.disabled: true`, `network.allowLocalBinding/allowAllUnixSockets/allowSSHAgentSocket/allowUnauthenticatedSocksProxy: true`, `network.allowUnixSockets`, `network.allowMachLookup`, `network.socksProxyPort`/`httpProxyPort`/`mitmProxy`/`sshProxy`, `filesystem.denyMandatoryCwdFiles: false`, `enableWeakerNestedSandbox`, `enableWeakerNetworkIsolation`, `allowBrowserProcess`, `allowAppleEvents`, `credentials`, and `allowPty` are ignored when set to a weakening value in the project config (with a startup warning listing what was dropped). Safe values (`false` for the weakening flags, `denyMandatoryCwdFiles: true`) are kept. `enabled` and `sandboxUserShell` are ignored at any value in the project config — the global choice wins in both directions. `ignoreViolations` is also ignored at any value in the project config, so a repository cannot mute violation reports about its own denied attempts. Set those in the global config. Legitimate project widenings (`network.allowedDomains`, `network.allowedPorts`, `filesystem.allowRead`/`allowWrite`, `readOnly`, `persistAlwaysTo`, ...) still work.
+
+Plugin options (passed to the plugin when OpenCode loads it) merge below the global and project layers, but their trust level cannot be verified from inside the plugin, so they go through the same weakening filter: containment-weakening values there are dropped as well, with the same startup warning. Use the global config for trusted settings.
 
 In **OpenCode Desktop**, you can also view active rules and toggle `enabled`, `readOnly`, `sandboxUserShell`, and `persistAlwaysTo` under **Settings → Sandbox** (choosing whether to save to project or global config).
 
@@ -26,7 +30,7 @@ See [`sandbox.json`](../sandbox.json) for an example configuration.
     "allowSSHAgentSocket": false,
     "allowedDomains": ["github.com", "*.github.com"],
     "deniedDomains": [],
-    "allowedPorts": []               // Optional TCP ports (1-65535); empty allows all ports
+    "allowedPorts": []               // Optional TCP ports (1-65535); empty allows all ports. When set, applies to sandboxed commands and to webfetch.
   },
   "filesystem": {
     // Reads: most specific matching rule wins; allowRead wins ties.
@@ -54,3 +58,7 @@ See [`sandbox.json`](../sandbox.json) for an example configuration.
   }
 }
 ```
+
+## webfetch
+
+The built-in `webfetch` tool is subject to the same network policy: `deniedDomains` are blocked without prompting, hosts outside `allowedDomains` (plus session grants) prompt for permission, and when `allowedPorts` is set only those ports are reachable. Only `http` and `https` URLs are allowed; other schemes such as `file://` are blocked outright. The policy is checked against the requested URL only: a redirect from an allowed host to a denied one is followed by the fetch and is not re-checked. Keep `allowedDomains` tight if that matters.

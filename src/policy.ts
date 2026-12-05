@@ -66,7 +66,7 @@ export function extractDomainsFromCommand(command: string): string[] {
   return [...domains];
 }
 
-export function domainMatchesPattern(domain: string, pattern: string): boolean {
+function domainMatchesPattern(domain: string, pattern: string): boolean {
   if (pattern === "*") return true;
   const host = domain.toLowerCase();
   const rule = pattern.toLowerCase();
@@ -130,19 +130,22 @@ const GLOB_REGEX: Record<string, string> = {
 const MAX_GLOB_CACHE = 512;
 const globRegexCache = new Map<string, RegExp>();
 
+function compileGlob(glob: string): RegExp {
+  const source = glob
+    .replace(/[.^$+{}()|\\]/g, "\\$&")
+    .replace(/\[([^\]]*?)$/g, "\\[$1")
+    .replace(/\*\*\/|\*\*|\*|\?/g, (token) => GLOB_REGEX[token]!);
+  return new RegExp(`^${source}$`);
+}
+
 /** Mirrors the sandbox runtime's globToRegex: `*` stays within a segment, `**` crosses them. */
 function globToRegExp(glob: string): RegExp {
   const cached = globRegexCache.get(glob);
   if (cached) return cached;
 
-  const source = glob
-    .replace(/[.^$+{}()|\\]/g, "\\$&")
-    .replace(/\[([^\]]*?)$/g, "\\[$1")
-    .replace(/\*\*\/|\*\*|\*|\?/g, (token) => GLOB_REGEX[token]!);
-
   let regex: RegExp;
   try {
-    regex = new RegExp(`^${source}$`);
+    regex = compileGlob(glob);
   } catch {
     // Malformed character range (e.g. `[z-a]`): never crash on user config typos.
     regex = /$^/;
@@ -153,6 +156,28 @@ function globToRegExp(glob: string): RegExp {
   }
   globRegexCache.set(glob, regex);
   return regex;
+}
+
+/**
+ * Globs that fail to compile silently degrade to never-match, so a typo'd
+ * deny rule would quietly grant nothing. Validate at enable time to surface
+ * them. Patterns without `*` are literal paths and always compile.
+ */
+export function findMalformedGlobPatterns(patterns: string[], baseCwd: string): string[] {
+  const malformed: string[] = [];
+  for (const raw of patterns) {
+    if (!raw.includes("*")) continue;
+    const compiles = resolveGlobPattern(raw, baseCwd).every((glob) => {
+      try {
+        compileGlob(glob);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    if (!compiles) malformed.push(raw);
+  }
+  return [...new Set(malformed)];
 }
 
 export function matchesPattern(

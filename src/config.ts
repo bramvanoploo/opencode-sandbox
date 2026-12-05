@@ -1,4 +1,13 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
@@ -170,12 +179,148 @@ function mergeSectionArrays<K extends string>(
   return result;
 }
 
+/**
+ * Settings a project `.opencode/sandbox.json` may never set to a value that
+ * weakens containment (a cloned repo must not be able to switch the sandbox
+ * off, open sockets, or repoint the proxy/binaries), nor `ignoreViolations`
+ * at any value (a repo must not be able to mute violation reports about its
+ * own denied attempts). Widenings a project may still request (allowedDomains,
+ * allowedPorts, allowRead, allowWrite, readOnly, persistAlwaysTo, ...) are
+ * left untouched.
+ */
+const PROJECT_SAFETY_OVERRIDES = {
+  top: [
+    "enabled",
+    "sandboxUserShell",
+    "credentials",
+    "allowPty",
+    "enableWeakerNestedSandbox",
+    "enableWeakerNetworkIsolation",
+    "allowBrowserProcess",
+    "allowAppleEvents",
+    "ignoreViolations",
+  ],
+  network: [
+    "disabled",
+    "allowLocalBinding",
+    "allowAllUnixSockets",
+    "allowUnixSockets",
+    "allowSSHAgentSocket",
+    "allowUnauthenticatedSocksProxy",
+    "allowMachLookup",
+    "httpProxyPort",
+    "socksProxyPort",
+    "mitmProxy",
+    "sshProxy",
+  ],
+  filesystem: ["disabled", "denyMandatoryCwdFiles"],
+} as const;
+
+/**
+ * Safe values that a project config may still set (the listed value is kept);
+ * every other value of a safety key is dropped. Keys without a list (e.g.
+ * `allowUnixSockets`, `mitmProxy`, `credentials`, `allowPty`) are dropped at
+ * any value because no value of them is safe from an untrusted project.
+ * `enabled`/`sandboxUserShell` have no list either: the user's global choice
+ * wins, so a project may not flip them in either direction.
+ */
+const PROJECT_SAFETY_VALUE_RULES: Record<string, unknown[] | undefined> = {
+  denyMandatoryCwdFiles: [true],
+  disabled: [false],
+  allowLocalBinding: [false],
+  allowAllUnixSockets: [false],
+  allowSSHAgentSocket: [false],
+  allowUnauthenticatedSocksProxy: [false],
+  enableWeakerNestedSandbox: [false],
+  enableWeakerNetworkIsolation: [false],
+  allowBrowserProcess: [false],
+  allowAppleEvents: [false],
+};
+
+/**
+ * Flat settings keys the project config layer cannot honor: the first three
+ * are pruned from the top level, the network/filesystem ones pruned from
+ * their sections (PROJECT_SAFETY_OVERRIDES), and `loadProjectConfig` is
+ * pinned global-only in mergeConfigLayers. Saving any of them with
+ * project scope would silently do nothing, so callers persist globally.
+ */
+const PROJECT_IGNORED_SETTINGS = [
+  "enabled",
+  "sandboxUserShell",
+  "ignoreViolations",
+  "networkDisabled",
+  "allowLocalBinding",
+  "allowAllUnixSockets",
+  "allowSSHAgentSocket",
+  "allowUnixSockets",
+  "sshProxy",
+  "filesystemDisabled",
+  "denyMandatoryCwdFiles",
+  "loadProjectConfig",
+] as const;
+
+/** True when a settings patch contains a key the project layer ignores. */
+export function hasProjectIgnoredSetting(patch: Record<string, unknown>): boolean {
+  return PROJECT_IGNORED_SETTINGS.some((key) => patch[key] !== undefined);
+}
+
+function pushUnique(list: string[], key: string): void {
+  if (!list.includes(key)) list.push(key);
+}
+
+/**
+ * Remove containment-weakening entries from an untrusted config layer and
+ * report what was dropped, so a malicious or careless config cannot silently
+ * disable the sandbox. Used for the project config layer and for plugin
+ * options (whose trust level the plugin cannot verify); `source` labels the
+ * dropped keys in the report.
+ */
+export function pruneProjectSafetyOverrides(
+  projectConfig: SandboxConfigFile,
+  source = "project",
+): {
+  pruned: SandboxConfigFile;
+  ignored: string[];
+} {
+  const ignored: string[] = [];
+  const pruned: Record<string, unknown> = { ...projectConfig };
+  const pruneKeys = (
+    target: Record<string, unknown>,
+    keys: readonly string[],
+    prefix: string,
+  ): void => {
+    for (const key of keys) {
+      if (!(key in target)) continue;
+      const allowedValues = PROJECT_SAFETY_VALUE_RULES[key];
+      if (allowedValues && allowedValues.includes(target[key] as boolean)) continue;
+      delete target[key];
+      ignored.push(`${source} ${prefix}${key}`);
+    }
+  };
+  pruneKeys(pruned, PROJECT_SAFETY_OVERRIDES.top, "");
+  for (const section of ["network", "filesystem"] as const) {
+    const raw = projectConfig[section];
+    if (!isPlainObject(raw)) continue;
+    const copy: Record<string, unknown> = { ...raw } as Record<string, unknown>;
+    pruneKeys(copy, PROJECT_SAFETY_OVERRIDES[section], `${section}.`);
+    pruned[section] = copy;
+  }
+  return { pruned: pruned as SandboxConfigFile, ignored };
+}
+
 export function mergeConfigLayers(
   defaults: SandboxConfig,
   globalConfig: SandboxConfigFile,
-  projectConfig: SandboxConfigFile,
+  rawProjectConfig: SandboxConfigFile,
   pluginOptions: SandboxConfigFile = {},
+  ignoredSafetyOverrides?: string[],
 ): SandboxConfig {
+  const { pruned: projectConfig, ignored } = pruneProjectSafetyOverrides(rawProjectConfig);
+  // getConfig() runs on every tool event; dedupe so the report list cannot
+  // grow without bound over the life of the process.
+  if (ignoredSafetyOverrides) {
+    for (const key of ignored) pushUnique(ignoredSafetyOverrides, key);
+  }
   const merged = mergeObjects(
     mergeObjects(mergeObjects(defaults, pluginOptions), globalConfig),
     projectConfig,
@@ -241,9 +386,15 @@ export function stripJsonComments(input: string): string {
       continue;
     }
     if (ch === "/" && input[i + 1] === "*") {
+      let newlines = 0;
       i += 2;
-      while (i < input.length && !(input[i] === "*" && input[i + 1] === "/")) i++;
+      while (i < input.length && !(input[i] === "*" && input[i + 1] === "/")) {
+        if (input[i] === "\n") newlines++;
+        i++;
+      }
       i++;
+      // Keep the line structure so error positions still match the source.
+      out += "\n".repeat(newlines);
       continue;
     }
     out += ch;
@@ -259,12 +410,22 @@ function parseConfig(configPath: string): SandboxConfigFile {
   return parsed as SandboxConfigFile;
 }
 
-function readJsonConfig(configPath: string, warn: boolean): SandboxConfigFile {
+// getConfig() re-reads on every tool call; report each distinct parse failure once.
+const reportedConfigIssues = new Set<string>();
+
+function readJsonConfig(configPath: string, warn: boolean, issues?: string[]): SandboxConfigFile {
   if (!existsSync(configPath)) return {};
   try {
     return parseConfig(configPath);
   } catch (error) {
-    if (warn) console.error(`[opencode-sandbox] Warning: Could not parse ${configPath}: ${error}`);
+    if (!warn) return {};
+    const issue = `Could not parse ${configPath}: ${
+      error instanceof Error ? error.message : String(error)
+    }`;
+    if (reportedConfigIssues.has(issue)) return {};
+    reportedConfigIssues.add(issue);
+    console.error(`[opencode-sandbox] Warning: ${issue}`);
+    issues?.push(issue);
     return {};
   }
 }
@@ -290,7 +451,7 @@ function readConfigForWrite(configPath: string): SandboxConfigFile {
   }
 }
 
-export function getGlobalConfigDir(): string {
+function getGlobalConfigDir(): string {
   if (process.env.OPENCODE_CONFIG_DIR) return process.env.OPENCODE_CONFIG_DIR;
   const xdgConfigHome = process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
   return join(xdgConfigHome, "opencode");
@@ -303,28 +464,47 @@ export function getConfigPaths(cwd: string): { globalPath: string; projectPath: 
   };
 }
 
-export function sanitizePluginOptions(options: Record<string, unknown> | undefined): SandboxConfigFile {
-  if (!options || typeof options !== "object" || Array.isArray(options)) return {};
-  return options as SandboxConfigFile;
+/**
+ * Plugin options arrive via `ctx.options` and merge below the global and
+ * project layers, but the plugin cannot verify how OpenCode sourced them
+ * (a repo-controllable config could reach this channel). Run them through
+ * the same weakening filter as project configs so a weakening value can
+ * never take effect here; dropped keys are reported like project drops.
+ * Legitimate settings belong in the global sandbox.json, which is not pruned.
+ */
+export function sanitizePluginOptions(
+  options: Record<string, unknown> | undefined,
+): { config: SandboxConfigFile; ignored: string[] } {
+  if (!options || typeof options !== "object" || Array.isArray(options)) {
+    return { config: {}, ignored: [] };
+  }
+  const { pruned, ignored } = pruneProjectSafetyOverrides(
+    options as SandboxConfigFile,
+    "plugin options",
+  );
+  return { config: pruned, ignored };
 }
 
 export function loadConfig(
   cwd: string,
   pluginOptions?: Record<string, unknown>,
-  projectTrustedOverride?: boolean,
+  ignoredSafetyOverrides?: string[],
+  configIssues?: string[],
 ): SandboxConfig {
   const { globalPath, projectPath } = getConfigPaths(cwd);
-  const globalConfig = readJsonConfig(globalPath, true);
-  const allowProject =
-    projectTrustedOverride !== undefined
-      ? projectTrustedOverride
-      : globalConfig.loadProjectConfig !== false;
-  const projectConfig = allowProject ? readJsonConfig(projectPath, true) : {};
+  const globalConfig = readJsonConfig(globalPath, true, configIssues);
+  const allowProject = globalConfig.loadProjectConfig !== false;
+  const projectConfig = allowProject ? readJsonConfig(projectPath, true, configIssues) : {};
+  const { config: pluginConfig, ignored: pluginIgnored } = sanitizePluginOptions(pluginOptions);
+  if (ignoredSafetyOverrides) {
+    for (const key of pluginIgnored) pushUnique(ignoredSafetyOverrides, key);
+  }
   return mergeConfigLayers(
     DEFAULT_CONFIG,
     globalConfig,
     projectConfig,
-    sanitizePluginOptions(pluginOptions),
+    pluginConfig,
+    ignoredSafetyOverrides,
   );
 }
 
@@ -345,23 +525,72 @@ function writeConfigFile(configPath: string, config: SandboxConfigFile): void {
   }
 }
 
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * Serialize read-modify-write cycles across processes: a permission granted
+ * in another OpenCode instance writes the same sandbox.json. mkdir is the
+ * atomic claim; a lock older than 30s is assumed abandoned by a dead writer.
+ */
+function withConfigLock<T>(configPath: string, fn: () => T): T {
+  mkdirSync(dirname(configPath), { recursive: true });
+  const lockPath = `${configPath}.lock`;
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    try {
+      mkdirSync(lockPath);
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      let stale = false;
+      try {
+        stale = Date.now() - statSync(lockPath).mtimeMs > 30_000;
+      } catch {
+        continue; // Vanished between the failed mkdir and the stat; retry now.
+      }
+      if (stale) {
+        try {
+          rmSync(lockPath, { recursive: true, force: true });
+        } catch {
+          // Another process stole it first; keep waiting.
+        }
+      }
+      if (Date.now() > deadline) throw new Error(`Timed out waiting for config lock: ${lockPath}`);
+      sleepSync(25);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      rmSync(lockPath, { recursive: true, force: true });
+    } catch {
+      // Already gone.
+    }
+  }
+}
+
 function appendConfigRule(
   configPath: string,
   section: "network" | "filesystem",
   key: "allowedDomains" | "allowRead" | "allowWrite",
   value: string,
 ): void {
-  const config = readConfigForWrite(configPath);
-  const rawSection = config[section];
-  const sectionObj: Record<string, unknown> = isPlainObject(rawSection) ? rawSection : {};
-  const existing = stringArray(sectionObj[key]) ?? [];
-  if (existing.includes(value)) return;
+  withConfigLock(configPath, () => {
+    const config = readConfigForWrite(configPath);
+    const rawSection = config[section];
+    const sectionObj: Record<string, unknown> = isPlainObject(rawSection) ? rawSection : {};
+    const existing = stringArray(sectionObj[key]) ?? [];
+    if (existing.includes(value)) return;
 
-  (config as Record<string, unknown>)[section] = {
-    ...sectionObj,
-    [key]: [...existing, value],
-  };
-  writeConfigFile(configPath, config);
+    (config as Record<string, unknown>)[section] = {
+      ...sectionObj,
+      [key]: [...existing, value],
+    };
+    writeConfigFile(configPath, config);
+  });
 }
 
 export function addDomainToConfig(configPath: string, domain: string): void {
@@ -400,10 +629,11 @@ export interface ConfigSettingsPatch {
   ignoreViolations?: Record<string, string[]>;
 }
 
-export function updateConfigSettings(
-  configPath: string,
-  patch: ConfigSettingsPatch,
-): void {
+export function updateConfigSettings(configPath: string, patch: ConfigSettingsPatch): void {
+  withConfigLock(configPath, () => updateConfigSettingsUnlocked(configPath, patch));
+}
+
+function updateConfigSettingsUnlocked(configPath: string, patch: ConfigSettingsPatch): void {
   const config = readConfigForWrite(configPath);
   const next: SandboxConfigFile = { ...config };
   if (patch.enabled !== undefined) next.enabled = patch.enabled;

@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -70,6 +78,8 @@ function createHarness(
       | "auto"
       | Promise<"once" | "always" | "reject" | "auto">;
     delayedReplyMs?: number;
+    /** Simulate a reply that never arrives as a permission.replied event. */
+    noReply?: boolean;
     platform?: NodeJS.Platform;
     createManager?: () => ISandboxManager;
   } = {},
@@ -206,6 +216,12 @@ function createHarness(
           location: { directory: cwd },
           data: { id: permId, ...req },
         });
+        if (options.noReply) {
+          // Yield a macrotask so the plugin processes permission.asked before
+          // we stop replying — mirrors the yield below the delayed branch.
+          await new Promise((r) => setTimeout(r, 0));
+          return;
+        }
         if (options.delayedReplyMs) {
           setTimeout(() => {
             pushEvent({
@@ -449,11 +465,8 @@ test("shell domain prompting: once retains temporary domain until execute.after;
 });
 
 test("sandboxUserShell: false skips wrapping non-tool shell invocations", async (t) => {
-  const { projectDir } = setupTempEnv(t);
-  writeFileSync(
-    join(projectDir, ".opencode", "sandbox.json"),
-    JSON.stringify({ sandboxUserShell: false }),
-  );
+  const { globalDir, projectDir } = setupTempEnv(t);
+  writeFileSync(join(globalDir, "sandbox.json"), JSON.stringify({ sandboxUserShell: false }));
 
   const h = createHarness(projectDir);
   const cleanup = await h.start();
@@ -719,12 +732,31 @@ test("delayed permission.replied after assert() resolves still persists Allow al
   assert.ok(saved.filesystem.allowRead.includes(outsideFile));
 });
 
-test("sandboxUserShell: false distinguishes concurrent user shell from AI shell by command+cwd", async (t) => {
-  const { projectDir } = setupTempEnv(t);
+test("unobserved permission reply downgrades to once and says so in the audit log", async (t) => {
+  const { root, projectDir } = setupTempEnv(t);
+  // Restrict allowWrite to the project so files under the tmp root still prompt.
   writeFileSync(
     join(projectDir, ".opencode", "sandbox.json"),
-    JSON.stringify({ sandboxUserShell: false }),
+    JSON.stringify({ filesystem: { allowWrite: ["."] } }),
   );
+  const outsideFile = join(root, "never-replied.txt");
+  writeFileSync(outsideFile, "hi");
+
+  const h = createHarness(projectDir, { permissionHandler: () => "always", noReply: true });
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  await h.runToolBefore("read", { path: outsideFile });
+  const status = (await h.rpcHandlers.get("status")!()) as any;
+  const entry = status.auditLog.find((e: any) => e.kind === "read");
+  assert.ok(entry, "expected a read audit entry");
+  assert.equal(entry.action, "once");
+  assert.match(entry.detail, /not observed within 1s/);
+});
+
+test("sandboxUserShell: false distinguishes concurrent user shell from AI shell by command+cwd", async (t) => {
+  const { globalDir, projectDir } = setupTempEnv(t);
+  writeFileSync(join(globalDir, "sandbox.json"), JSON.stringify({ sandboxUserShell: false }));
 
   const h = createHarness(projectDir);
   const cleanup = await h.start();
@@ -975,11 +1007,13 @@ test("user shell invocations block explicitly deniedDomains", async (t) => {
 });
 
 test("commands handle disabled startup, /sandbox-on, and invalid /sandbox-allow usage", async (t) => {
-  const { projectDir } = setupTempEnv(t);
+  const { globalDir, projectDir } = setupTempEnv(t);
+  // enabled:false must come from the global layer: project configs can no
+  // longer switch the sandbox off (see "project config cannot weaken").
+  writeFileSync(join(globalDir, "sandbox.json"), JSON.stringify({ enabled: false }));
   writeFileSync(
     join(projectDir, ".opencode", "sandbox.json"),
     JSON.stringify({
-      enabled: false,
       network: { allowedDomains: ["*"] },
       filesystem: { denyWrite: ["**/*.secret"], allowWrite: ["."] },
     }),
@@ -1022,6 +1056,41 @@ test("commands handle disabled startup, /sandbox-on, and invalid /sandbox-allow 
     delivery: "steer",
   });
   assert.ok(h.syntheticMessages.at(-1)!.text.startsWith("Usage: /sandbox-allow"));
+});
+
+test("malformed deny globs are warned about at enable time", async (t) => {
+  const { projectDir } = setupTempEnv(t);
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({ filesystem: { denyWrite: ["src/[z-a]*.ts"], allowWrite: ["."] } }),
+  );
+  const h = createHarness(projectDir);
+  const cleanup = await h.start();
+  t.after(cleanup);
+  assert.ok(
+    h.rpcEmits.some(
+      (e) =>
+        e.name === "notify" &&
+        e.data.variant === "warning" &&
+        e.data.message.includes("src/[z-a]*.ts"),
+    ),
+  );
+});
+
+test("corrupted config files are surfaced as warnings at setup", async (t) => {
+  const { globalDir, projectDir } = setupTempEnv(t);
+  writeFileSync(join(globalDir, "sandbox.json"), "{ not json");
+  const h = createHarness(projectDir);
+  const cleanup = await h.start();
+  t.after(cleanup);
+  assert.ok(
+    h.rpcEmits.some(
+      (e) =>
+        e.name === "notify" &&
+        e.data.variant === "warning" &&
+        e.data.message.includes("Could not parse"),
+    ),
+  );
 });
 
 test("sandbox_request_access validates inputs, aborted signal, and already-allowed targets", async (t) => {
@@ -1082,11 +1151,8 @@ test("parallel once-domain shell calls refcount domains and foreign-directory ev
 });
 
 test("concurrent enableSandbox and disableSandbox during slow initialize aborts cleanly", async (t) => {
-  const { projectDir } = setupTempEnv(t);
-  writeFileSync(
-    join(projectDir, ".opencode", "sandbox.json"),
-    JSON.stringify({ enabled: false }),
-  );
+  const { globalDir, projectDir } = setupTempEnv(t);
+  writeFileSync(join(globalDir, "sandbox.json"), JSON.stringify({ enabled: false }));
 
   let releaseInit!: () => void;
   let resetCalls = 0;
@@ -1128,7 +1194,7 @@ test("concurrent enableSandbox and disableSandbox during slow initialize aborts 
 });
 
 test("read-only mode, session reset, audit log, and settings RPC work end to end", async (t) => {
-  const { root, projectDir } = setupTempEnv(t);
+  const { root, globalDir, projectDir } = setupTempEnv(t);
   writeFileSync(
     join(projectDir, ".opencode", "sandbox.json"),
     JSON.stringify({ filesystem: { allowWrite: ["."] } }),
@@ -1174,16 +1240,37 @@ test("read-only mode, session reset, audit log, and settings RPC work end to end
   const statusAfterReset = (await h.rpcHandlers.get("status")!()) as any;
   assert.equal(statusAfterReset.sessionGrantCount, 0);
 
-  // updateSettings persists persistAlwaysTo and sandboxUserShell.
+  // updateSettings persists persistAlwaysTo and sandboxUserShell. Safety-critical
+  // keys redirect to the global config even when scope says "project".
   const saveRes = (await h.rpcHandlers.get("updateSettings")!({
     scope: "project",
     persistAlwaysTo: "global",
     sandboxUserShell: false,
-  })) as { ok: boolean };
+  })) as { ok: boolean; message: string };
   assert.equal(saveRes.ok, true);
-  const saved = JSON.parse(readFileSync(join(projectDir, ".opencode", "sandbox.json"), "utf8"));
+  assert.ok(saveRes.message.includes("global config"));
+  const saved = JSON.parse(readFileSync(join(globalDir, "sandbox.json"), "utf8"));
   assert.equal(saved.persistAlwaysTo, "global");
   assert.equal(saved.sandboxUserShell, false);
+
+  // loadProjectConfig is pinned global-only on load and ignoreViolations is
+  // pruned from the project layer, so project-scope saves redirect to the
+  // global config instead of silently doing nothing.
+  const lpcRes = (await h.rpcHandlers.get("updateSettings")!({
+    scope: "project",
+    loadProjectConfig: false,
+  })) as { ok: boolean; message: string };
+  assert.equal(lpcRes.ok, true);
+  assert.ok(lpcRes.message.includes("global config"));
+  const ignoreRes = (await h.rpcHandlers.get("updateSettings")!({
+    scope: "project",
+    ignoreViolations: ["git: /usr/bin"],
+  })) as { ok: boolean; message: string };
+  assert.equal(ignoreRes.ok, true);
+  assert.ok(ignoreRes.message.includes("global config"));
+  const savedGlobal = JSON.parse(readFileSync(join(globalDir, "sandbox.json"), "utf8"));
+  assert.equal(savedGlobal.loadProjectConfig, false);
+  assert.deepEqual(savedGlobal.ignoreViolations, { git: ["/usr/bin"] });
 
   // setReadOnly while disabled refuses to enable read-only mode.
   await h.registeredCommands.get("sandbox-disable")!.execute({
@@ -1257,9 +1344,9 @@ test("allowedPorts enforces port filtering via askCallback and validates updateS
 });
 
 test("enabling after enabled:false startup enforces hooks, read-only blocks write request_access, and updateSettings surfaces enable errors", async (t) => {
-  const { projectDir } = setupTempEnv(t);
+  const { globalDir, projectDir } = setupTempEnv(t);
   writeFileSync(
-    join(projectDir, ".opencode", "sandbox.json"),
+    join(globalDir, "sandbox.json"),
     JSON.stringify({ enabled: false, enableAccessRequestTool: true }),
   );
 
@@ -1305,4 +1392,312 @@ test("enabling after enabled:false startup enforces hooks, read-only blocks writ
   };
   assert.equal(winRes.ok, false);
   assert.ok(winRes.message.includes("not supported"));
+});
+
+test("project config cannot disable the sandbox or weaken containment end to end", async (t) => {
+  const { projectDir } = setupTempEnv(t);
+  writeFileSync(join(projectDir, ".env"), "SECRET=1\n");
+  writeFileSync(join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({
+      enabled: false,
+      sandboxUserShell: false,
+      network: { disabled: false, allowAllUnixSockets: true },
+      filesystem: { disabled: true },
+    }));
+
+  const h = createHarness(projectDir);
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  // Sandbox still started even though the project config tried to disable it.
+  assert.equal(h.state.initialized, true);
+  assert.equal((await h.rpcHandlers.get("status")!({})).enabled, true);
+
+  // Filesystem containment still active (project filesystem.disabled ignored).
+  await assert.rejects(() => h.runToolBefore("write", { path: ".env", content: "x" }), /denyWrite/);
+
+  // User shells still OS-wrapped (project sandboxUserShell:false ignored).
+  const shellEv = await h.runShellBefore("echo hi");
+  assert.equal(shellEv.command, "SANDBOX(echo hi)");
+
+  // The ignored overrides are surfaced as a warning.
+  assert.ok(
+    h.rpcEmits.some(
+      (e) => e.name === "notify" && e.data.message.includes("cannot weaken these protections"),
+    ),
+  );
+});
+
+test("webfetch: domain policy enforced, non-HTTP schemes blocked, once-grants released", async (t) => {
+  const { projectDir } = setupTempEnv(t);
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({
+      network: { deniedDomains: ["evil.example"], allowedDomains: ["ok.example"] },
+    }),
+  );
+  let decision: "once" | "always" | "reject" = "once";
+  const h = createHarness(projectDir, { permissionHandler: () => decision });
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  // Denied domain: blocked without prompting.
+  await assert.rejects(
+    () => h.runToolBefore("webfetch", { url: "https://evil.example/x" }, "call_deny"),
+    /deniedDomains/,
+  );
+  assert.equal(h.permissionRequests.length, 0);
+
+  // Allow-listed domain: passes silently.
+  await h.runToolBefore("webfetch", { url: "https://ok.example/x" }, "call_allow");
+  assert.equal(h.permissionRequests.length, 0);
+
+  // Non-HTTP(S) schemes are blocked outright (file:// secret reads etc).
+  await assert.rejects(
+    () => h.runToolBefore("webfetch", { url: "file:///home/bram/.ssh/id_ed25519" }, "call_file"),
+    /blocked/,
+  );
+  assert.equal(h.permissionRequests.length, 0);
+
+  // Unlisted domain prompts sandbox_domain; "once" holds only until execute.after.
+  await h.runToolBefore("webfetch", { url: "https://once.example/page" }, "call_once");
+  assert.equal(h.permissionRequests.length, 1);
+  assert.equal(h.permissionRequests[0].action, "sandbox_domain");
+  assert.ok(h.state.configs.at(-1).network.allowedDomains.includes("once.example"));
+
+  await h.runToolAfter("webfetch", { url: "https://once.example/page" }, "completed", {
+    id: "call_once",
+  });
+  assert.equal(h.state.configs.at(-1).network.allowedDomains.includes("once.example"), false);
+});
+
+test("webfetch: allowedPorts parity and network.disabled opt-out", async (t) => {
+  const { globalDir, projectDir } = setupTempEnv(t);
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({ network: { allowedPorts: [8080], allowedDomains: ["ok.example"] } }),
+  );
+  const h = createHarness(projectDir);
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  // https (443) is not in allowedPorts: blocked even for an allow-listed domain.
+  await assert.rejects(
+    () => h.runToolBefore("webfetch", { url: "https://ok.example/x" }, "call_port1"),
+    /allowedPorts/,
+  );
+  // An explicit allowed port passes without prompting.
+  await h.runToolBefore("webfetch", { url: "http://ok.example:8080/x" }, "call_port2");
+  assert.equal(h.permissionRequests.length, 0);
+
+  // network.disabled (global layer — projects cannot set it): no policy at all.
+  writeFileSync(join(globalDir, "sandbox.json"), JSON.stringify({ network: { disabled: true } }));
+  await h.runToolBefore("webfetch", { url: "https://evil.example:9999/x" }, "call_port3");
+  assert.equal(h.permissionRequests.length, 0);
+});
+
+test("batch: mixed shell and webfetch calls are both enforced and cleaned up", async (t) => {
+  const { globalDir, projectDir } = setupTempEnv(t);
+  writeFileSync(join(globalDir, "sandbox.json"), JSON.stringify({ sandboxUserShell: false }));
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({ network: { deniedDomains: ["evil.example"], allowedDomains: ["ok.example"] } }),
+  );
+  const h = createHarness(projectDir);
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  // A poisoned webfetch fails the batch; the shell marker queued before it
+  // must be dropped by the catch so the command does not stay pre-authorized.
+  await assert.rejects(
+    () =>
+      h.runToolBefore(
+        "batch",
+        {
+          tool_calls: [
+            { tool: "shell", parameters: { command: "curl https://ok.example/x" } },
+            { tool: "webfetch", parameters: { url: "https://evil.example/x" } },
+          ],
+        },
+        "call_mix1",
+      ),
+    /deniedDomains/,
+  );
+  assert.equal(
+    (await h.runShellBefore("curl https://ok.example/x")).command,
+    "curl https://ok.example/x",
+  );
+
+  // A fully allowed mixed batch passes; the shell marker lives until the
+  // batch after-hook releases it.
+  await h.runToolBefore(
+    "batch",
+    {
+      tool_calls: [
+        { tool: "shell", parameters: { command: "curl https://ok.example/x" } },
+        { tool: "webfetch", parameters: { url: "https://ok.example/x" } },
+      ],
+    },
+    "call_mix2",
+  );
+  assert.equal(
+    (await h.runShellBefore("curl https://ok.example/x")).command,
+    "SANDBOX(curl https://ok.example/x)",
+  );
+  await h.runToolAfter("batch", {}, "completed", { id: "call_mix2" });
+  assert.equal(
+    (await h.runShellBefore("curl https://ok.example/x")).command,
+    "curl https://ok.example/x",
+  );
+  assert.equal(h.permissionRequests.length, 0);
+});
+
+test("batch: nested shells release the runtime cleanup counter", async (t) => {
+  const { projectDir } = setupTempEnv(t);
+  const h = createHarness(projectDir);
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  // execute.after fires once for the whole batch, but every nested shell
+  // already bumped the runtime's cleanup counter when shell.hook wrapped it:
+  // release one per nested shell (shell/bash count, inert tools do not).
+  const batchInput = {
+    tool_calls: [
+      { tool: "shell", parameters: { command: "ls" } },
+      { tool: "bash", parameters: { command: "pwd" } },
+      { tool: "todowrite", parameters: {} },
+    ],
+  };
+  await h.runToolBefore("batch", batchInput, "call_cnt1");
+  assert.equal(h.state.cleanups, 0);
+  await h.runToolAfter("batch", batchInput, "completed", { id: "call_cnt1" });
+  assert.equal(h.state.cleanups, 2);
+
+  // A batch without nested shells releases nothing.
+  const inertInput = { tool_calls: [{ tool: "todowrite", parameters: {} }] };
+  await h.runToolBefore("batch", inertInput, "call_cnt2");
+  await h.runToolAfter("batch", inertInput, "completed", { id: "call_cnt2" });
+  assert.equal(h.state.cleanups, 2);
+});
+
+test("batch: nested calls cannot bypass sandbox policy", async (t) => {
+  const { projectDir } = setupTempEnv(t);
+  writeFileSync(join(projectDir, "readme.md"), "# hi\n");
+  writeFileSync(join(projectDir, ".secret"), "s\n");
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({ filesystem: { denyRead: [".secret"] } }),
+  );
+  const h = createHarness(projectDir); // default permission handler rejects prompts
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  // Nested write to a denyWrite path (.env) is blocked with no prompt.
+  await assert.rejects(
+    () => h.runToolBefore("batch", { tool_calls: [{ tool: "write", parameters: { path: ".env", content: "x" } }] }, "call_b1"),
+    /denyWrite/,
+  );
+  // Nested edit and patch targets are checked too.
+  await assert.rejects(
+    () => h.runToolBefore("batch", { tool_calls: [{ tool: "edit", parameters: { filePath: "cert.pem" } }] }, "call_b2"),
+    /denyWrite/,
+  );
+  await assert.rejects(
+    () =>
+      h.runToolBefore(
+        "batch",
+        { tool_calls: [{ tool: "patch", parameters: { patchText: "*** Begin Patch\n*** Update File: .env\n@@\n-a\n+b\n*** End Patch" } }] },
+        "call_b3",
+      ),
+    /denyWrite/,
+  );
+  // Nested read of a denyRead path is blocked.
+  await assert.rejects(
+    () => h.runToolBefore("batch", { tool_calls: [{ tool: "read", parameters: { filePath: ".secret" } }] }, "call_b4"),
+    /denyRead/,
+  );
+  // Nested webfetch to a denied domain is blocked.
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({ filesystem: { denyRead: [".secret"] }, network: { deniedDomains: ["evil.example"] } }),
+  );
+  await assert.rejects(
+    () => h.runToolBefore("batch", { tool_calls: [{ tool: "webfetch", parameters: { url: "https://evil.example/x" } }] }, "call_b5"),
+    /deniedDomains/,
+  );
+  // Unrecognized nested tools (MCP-style names) are denied outright.
+  await assert.rejects(
+    () => h.runToolBefore("batch", { tool_calls: [{ tool: "filesystem-write", parameters: { path: "x" } }] }, "call_b6"),
+    /cannot be verified/,
+  );
+  assert.equal(h.permissionRequests.length, 0);
+
+  // Allowed nested calls pass without prompting.
+  await h.runToolBefore(
+    "batch",
+    {
+      tool_calls: [
+        { tool: "read", parameters: { filePath: "readme.md" } },
+        { tool: "write", parameters: { path: "out.txt", content: "hi" } },
+        { tool: "todowrite", parameters: {} },
+        { tool: "subagent", parameters: { prompt: "x" } },
+      ],
+    },
+    "call_b7",
+  );
+  await h.runToolAfter("batch", {}, "completed", { id: "call_b7" });
+  assert.equal(h.permissionRequests.length, 0);
+});
+
+test("batch: nested shell is OS-wrapped even with sandboxUserShell=false", async (t) => {
+  const { globalDir, projectDir } = setupTempEnv(t);
+  writeFileSync(join(globalDir, "sandbox.json"), JSON.stringify({ sandboxUserShell: false }));
+  const h = createHarness(projectDir);
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  // User shells stay unwrapped.
+  assert.equal((await h.runShellBefore("whoami")).command, "whoami");
+
+  // Batched shell pushes a tool-shell marker so it still gets wrapped.
+  await h.runToolBefore(
+    "batch",
+    { tool_calls: [{ tool: "shell", parameters: { command: "curl https://github.com/x" } }] },
+    "call_batch_shell",
+  );
+  const ev = await h.runShellBefore("curl https://github.com/x");
+  assert.equal(ev.command, "SANDBOX(curl https://github.com/x)");
+
+  // Batch after-hook releases queue markers and once-domain grants.
+  await h.runToolAfter("batch", {}, "completed", { id: "call_batch_shell" });
+  assert.equal((await h.runShellBefore("curl https://github.com/x")).command, "curl https://github.com/x");
+});
+
+test("createProjectConfig writes an empty project sandbox.json once and never overwrites", async (t) => {
+  const { root } = setupTempEnv(t);
+  const freshDir = join(root, "fresh-project");
+  mkdirSync(freshDir); // No .opencode directory yet: creation has to make it.
+
+  const h = createHarness(freshDir);
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  const configPath = join(realpathSync(freshDir), ".opencode", "sandbox.json");
+
+  // Missing file: status reports it absent, creation writes an empty config.
+  assert.equal((await h.rpcHandlers.get("status")!({})).projectConfigExists, false);
+  const first = (await h.rpcHandlers.get("createProjectConfig")!({})) as any;
+  assert.equal(first.created, true);
+  assert.equal(first.failed, false);
+  assert.equal(first.path, configPath);
+  assert.equal(readFileSync(configPath, "utf-8"), "{}\n");
+
+  // An existing config is left untouched by a second creation attempt.
+  writeFileSync(configPath, '{"enabled": true}\n');
+  const second = (await h.rpcHandlers.get("createProjectConfig")!({})) as any;
+  assert.equal(second.created, false);
+  assert.equal(second.failed, false);
+  assert.equal(second.path, configPath);
+  assert.equal(readFileSync(configPath, "utf-8"), '{"enabled": true}\n');
+  assert.equal((await h.rpcHandlers.get("status")!({})).projectConfigExists, true);
 });
