@@ -124,6 +124,7 @@ function createGuiHarness(
   const toasts: any[] = [];
   const dialogs: any[] = [];
   const openedLinks: any[] = [];
+  const openedExternalUrls: string[] = [];
   const openedSettings: string[] = [];
   const additions = new Map<unknown, any[]>();
   const notifyListeners: Array<(ev: any) => void> = [];
@@ -159,6 +160,11 @@ function createGuiHarness(
     links: {
       open: (link: any) => {
         openedLinks.push(link);
+      },
+    },
+    system: {
+      openExternal: (url: string) => {
+        openedExternalUrls.push(url);
       },
     },
     toast: {
@@ -346,6 +352,7 @@ function createGuiHarness(
     renderedComponents,
     rpcCalls,
     openedLinks,
+    openedExternalUrls,
     openedSettings,
     getStatusCalls: () => statusCalls,
     getClosedDialogs: () => closedDialogs,
@@ -492,6 +499,23 @@ test("gui plugin registers ComposerPill, TitlebarItem, SettingsPage, Commands, a
   await new Promise((r) => setTimeout(r, 5));
   assert.equal(h.toasts.at(-1).variant, "error");
   assert.ok(h.toasts.at(-1).description.includes("Invalid port"));
+
+  // Links section at bottom of SettingsPage opens GitHub repo, Issue tracker, and npm package.
+  const githubBtn = h.renderedComponents.find((c) => c.props?.children === "Open GitHub");
+  const issuesBtn = h.renderedComponents.find((c) => c.props?.children === "Open Issues");
+  const npmBtn = h.renderedComponents.find((c) => c.props?.children === "Open npm");
+  assert.ok(githubBtn && issuesBtn && npmBtn);
+  assert.equal(githubBtn.props.icon, "github");
+  assert.equal(issuesBtn.props.icon, "circle-exclamation");
+  assert.equal(npmBtn.props.icon, "cube");
+  githubBtn.props.onClick();
+  issuesBtn.props.onClick();
+  npmBtn.props.onClick();
+  assert.deepEqual(h.openedExternalUrls, [
+    "https://github.com/bramvanoploo/opencode-sandbox",
+    "https://github.com/bramvanoploo/opencode-sandbox/issues",
+    "https://www.npmjs.com/package/@bramvanoploo/opencode-sandbox",
+  ]);
 
   // Every RPC call routed to the mounted session's directory, never the
   // server's default (home-based) location.

@@ -1235,6 +1235,52 @@ export default Plugin.define({
               </div>
             </ctx.ui.SettingsSection>
           ) : null}
+          <ctx.ui.SettingsSection title="Links">
+            <ctx.ui.SettingsRow
+              title="GitHub repository"
+              description="Source code, releases, and documentation."
+            >
+              <ctx.ui.Button
+                variant="neutral"
+                icon="github"
+                onClick={() =>
+                  ctx.system.openExternal("https://github.com/bramvanoploo/opencode-sandbox")
+                }
+              >
+                Open GitHub
+              </ctx.ui.Button>
+            </ctx.ui.SettingsRow>
+            <ctx.ui.SettingsRow
+              title="Issue tracker"
+              description="Report bugs or request new features."
+            >
+              <ctx.ui.Button
+                variant="neutral"
+                icon="circle-exclamation"
+                onClick={() =>
+                  ctx.system.openExternal("https://github.com/bramvanoploo/opencode-sandbox/issues")
+                }
+              >
+                Open Issues
+              </ctx.ui.Button>
+            </ctx.ui.SettingsRow>
+            <ctx.ui.SettingsRow
+              title="npm package"
+              description="Published @bramvanoploo/opencode-sandbox package on npmjs."
+            >
+              <ctx.ui.Button
+                variant="neutral"
+                icon="cube"
+                onClick={() =>
+                  ctx.system.openExternal(
+                    "https://www.npmjs.com/package/@bramvanoploo/opencode-sandbox",
+                  )
+                }
+              >
+                Open npm
+              </ctx.ui.Button>
+            </ctx.ui.SettingsRow>
+          </ctx.ui.SettingsSection>
         </ctx.ui.SettingsLayout>
       ),
     });

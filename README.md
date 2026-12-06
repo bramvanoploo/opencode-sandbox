@@ -9,6 +9,13 @@ Sandboxes OpenCode like this:
 - **Shell (`shell` / `bash` and user shell)**: uses [`@carderne/sandbox-runtime`](https://www.npmjs.com/package/@carderne/sandbox-runtime) (`bubblewrap` on Linux, `sandbox-exec` on macOS) to restrict network domains/ports and filesystem access at the OS level.
 - **Activity Log**: records allowed, blocked, and OS-sandboxed actions with secret redaction to a bounded, rotating JSONL log (`~/.config/opencode/sandbox-audit.jsonl`), viewable in OpenCode Desktop (**Settings → Sandbox** / **Activity Log** dialog) and via `/sandbox-log`.
 
+## Companion Plugin
+
+`@bramvanoploo/opencode-sandbox` and [`@bramvanoploo/opencode-mcp-sandbox`](https://github.com/bramvanoploo/opencode-mcp-sandbox) ([npm](https://www.npmjs.com/package/@bramvanoploo/opencode-mcp-sandbox)) are **companion plugins** designed to be used together:
+
+- **`@bramvanoploo/opencode-sandbox`** (this plugin) sandboxes OpenCode's built-in file tools (`read`, `write`, `edit`, `patch`, `glob`, `grep`, `list`, `cd`), `webfetch`, and `shell`/`bash` commands.
+- **[`@bramvanoploo/opencode-mcp-sandbox`](https://github.com/bramvanoploo/opencode-mcp-sandbox)** ([npm](https://www.npmjs.com/package/@bramvanoploo/opencode-mcp-sandbox)) sandboxes the **local MCP server processes** spawned by OpenCode — closing the gap that `opencode-sandbox` cannot intercept — while automatically skipping **remote** MCP servers (`http`/`sse`).
+
 ## Prerequisites
 
 `@carderne/sandbox-runtime` requires [`ripgrep`](https://github.com/BurntSushi/ripgrep) (`rg`) on your `PATH` (and `bubblewrap` / `bwrap` + `socat` on Linux).
