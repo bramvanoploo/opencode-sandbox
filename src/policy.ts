@@ -25,11 +25,12 @@ export function decideReadPolicy(
   denyRead: string[],
   baseCwd: string = process.cwd(),
 ): "allow" | "deny" | "prompt" {
+  const absolutePath = canonicalizePath(path, baseCwd);
   const specificity = (patterns: string[]) =>
     Math.max(
       -1,
       ...patterns
-        .filter((pattern) => matchesPattern(path, [pattern], baseCwd))
+        .filter((pattern) => matchesCanonicalPath(absolutePath, pattern, baseCwd))
         .map((pattern) => patternSpecificity(pattern, baseCwd)),
     );
   const allow = specificity(allowRead);
@@ -67,14 +68,16 @@ export function extractDomainsFromCommand(command: string): string[] {
 }
 
 function domainMatchesPattern(domain: string, pattern: string): boolean {
-  if (pattern === "*") return true;
-  const host = domain.toLowerCase();
-  const rule = pattern.toLowerCase();
-  if (rule.startsWith("*.")) {
-    const base = rule.slice(2);
+  const host = domain.trim().toLowerCase().replace(/\.+$/, "");
+  const rawRule = pattern.trim().toLowerCase();
+  if (!host || !rawRule) return false;
+  if (rawRule === "*") return true;
+  if (rawRule.startsWith("*.")) {
+    const base = rawRule.slice(2).replace(/\.+$/, "");
+    if (!base) return false;
     return host === base || host.endsWith("." + base);
   }
-  return host === rule;
+  return host === rawRule.replace(/\.+$/, "");
 }
 
 export function allowsAllDomains(allowedDomains: string[] | undefined): boolean {
@@ -127,11 +130,20 @@ const GLOB_REGEX: Record<string, string> = {
   "?": "[^/]",
 };
 
+const MAX_GLOB_LENGTH = 512;
+const MAX_RECURSIVE_WILDCARDS = 8;
 const MAX_GLOB_CACHE = 512;
 const globRegexCache = new Map<string, RegExp>();
 
 function compileGlob(glob: string): RegExp {
-  const source = glob
+  if (glob.length > MAX_GLOB_LENGTH) {
+    throw new Error("Glob pattern too long");
+  }
+  const normalized = glob.replace(/(\*\*\/)+/g, "**/").replace(/\*{3,}/g, "**");
+  if ((normalized.match(/\*\*/g)?.length ?? 0) > MAX_RECURSIVE_WILDCARDS) {
+    throw new Error("Too many recursive wildcards");
+  }
+  const source = normalized
     .replace(/[.^$+{}()|\\]/g, "\\$&")
     .replace(/\[([^\]]*?)$/g, "\\[$1")
     .replace(/\*\*\/|\*\*|\*|\?/g, (token) => GLOB_REGEX[token]!);
@@ -180,22 +192,28 @@ export function findMalformedGlobPatterns(patterns: string[], baseCwd: string): 
   return [...new Set(malformed)];
 }
 
+function matchesCanonicalPath(
+  absolutePath: string,
+  pattern: string,
+  baseCwd: string,
+): boolean {
+  if (pattern.includes("*")) {
+    return resolveGlobPattern(pattern, baseCwd).some((glob) =>
+      globToRegExp(glob).test(absolutePath),
+    );
+  }
+  const absolutePattern = canonicalizePath(pattern, baseCwd);
+  const separator = absolutePattern.endsWith("/") ? "" : "/";
+  return absolutePath === absolutePattern || absolutePath.startsWith(absolutePattern + separator);
+}
+
 export function matchesPattern(
   filePath: string,
   patterns: string[],
   baseCwd: string = process.cwd(),
 ): boolean {
   const absolutePath = canonicalizePath(filePath, baseCwd);
-  return patterns.some((pattern) => {
-    if (pattern.includes("*")) {
-      return resolveGlobPattern(pattern, baseCwd).some((glob) =>
-        globToRegExp(glob).test(absolutePath),
-      );
-    }
-    const absolutePattern = canonicalizePath(pattern, baseCwd);
-    const separator = absolutePattern.endsWith("/") ? "" : "/";
-    return absolutePath === absolutePattern || absolutePath.startsWith(absolutePattern + separator);
-  });
+  return patterns.some((pattern) => matchesCanonicalPath(absolutePath, pattern, baseCwd));
 }
 
 export interface PatchTarget {

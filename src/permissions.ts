@@ -1,6 +1,14 @@
 import { randomUUID } from "node:crypto";
+import { dirname, join } from "node:path";
 import type { Context as PluginContext } from "@opencode/plugin/promise/plugin";
 import { Error as ToolError } from "@opencode/plugin/promise/tool";
+
+import {
+  AuditLog,
+  type AuditAction,
+  type AuditEntry,
+  type AuditKind,
+} from "./audit-log.js";
 
 import {
   addDomainToConfig,
@@ -91,6 +99,16 @@ function delay(ms: number): Promise<undefined> {
   return new Promise((resolve) => setTimeout(() => resolve(undefined), ms));
 }
 
+export function redactShellSecrets(command: string): string {
+  return command
+    .replace(/(https?|socks5h?|ssh):\/\/([^/\s@:]+):([^/\s@]+)@/gi, "$1://$2:***@")
+    .replace(/(Authorization\s*:\s*(?:Bearer|Basic)\s+)\S+/gi, "$1***")
+    .replace(
+      /\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY)\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s]+)/gi,
+      "$1***",
+    );
+}
+
 export function sandboxDenyError(
   noun: string,
   target: string,
@@ -105,15 +123,7 @@ export function sandboxDenyError(
   });
 }
 
-export interface AuditEntry {
-  timestamp: number;
-  kind: PermissionKind;
-  target: string;
-  action: "denied" | "once" | "always" | "rejected";
-  detail?: string;
-}
-
-const MAX_AUDIT_ENTRIES = 25;
+export type { AuditAction, AuditEntry, AuditKind };
 
 export interface PermissionCoordinatorOptions {
   ctx: PluginContext;
@@ -125,6 +135,7 @@ export interface PermissionCoordinatorOptions {
   isInitialized: () => boolean;
   isReadOnly: () => boolean;
   refreshSandbox: (config?: SandboxConfig) => Promise<void>;
+  auditLogPath?: string;
 }
 
 export class PermissionCoordinator {
@@ -140,7 +151,7 @@ export class PermissionCoordinator {
 
   readonly onceDomainRefCounts = new Map<string, number>();
   private readonly callOnceDomains = new Map<string, string[]>();
-  private readonly auditEntries: AuditEntry[] = [];
+  private readonly auditLog: AuditLog;
 
   private readonly askedTokens = new Set<string>();
   private readonly permissionIdToToken = new Map<string, string>();
@@ -165,32 +176,49 @@ export class PermissionCoordinator {
     this.isInitializedFn = options.isInitialized;
     this.isReadOnlyFn = options.isReadOnly;
     this.refreshSandboxFn = options.refreshSandbox;
+    const logPath =
+      options.auditLogPath ??
+      join(dirname(getConfigPaths(options.defaultCwd).globalPath), "sandbox-audit.jsonl");
+    this.auditLog = new AuditLog({ logPath });
   }
 
   private recordAudit(
-    kind: PermissionKind,
+    kind: AuditKind,
     target: string,
-    action: AuditEntry["action"],
+    action: AuditAction,
     detail?: string,
   ): void {
-    this.auditEntries.push({
-      timestamp: Date.now(),
-      kind,
-      target,
-      action,
-      ...(detail ? { detail } : {}),
-    });
-    if (this.auditEntries.length > MAX_AUDIT_ENTRIES) {
-      this.auditEntries.shift();
-    }
+    this.auditLog.record(kind, target, action, detail);
   }
 
   getAuditLog(): AuditEntry[] {
-    return [...this.auditEntries];
+    return this.auditLog.getEntries();
+  }
+
+  getAuditLogPath(): string | undefined {
+    return this.auditLog.getLogPath();
+  }
+
+  flushAuditLog(): Promise<void> {
+    return this.auditLog.flush();
+  }
+
+  clearAuditLog(): Promise<void> {
+    return this.auditLog.clear();
+  }
+
+  recordAllowedNetwork(target: string, detail: string): void {
+    this.recordAudit("domain", target, "allowed", detail);
   }
 
   recordDeniedNetwork(target: string, detail: string): void {
     this.recordAudit("domain", target, "denied", detail);
+  }
+
+  recordShellSandboxed(command: string): void {
+    const trimmed = redactShellSecrets(command).trim().replace(/\s+/g, " ");
+    const summary = trimmed.length > 140 ? `${trimmed.slice(0, 137)}...` : trimmed;
+    this.recordAudit("shell", summary || "(empty)", "allowed", "os-sandbox");
   }
 
   getSessionGrantCount(): number {
@@ -478,6 +506,8 @@ export class PermissionCoordinator {
     }
     if (policy === "prompt") {
       await this.assertSandboxPermission({ kind: "read", target: targetPath, meta });
+    } else {
+      this.recordAudit("read", targetPath, "allowed", "allowRead");
     }
   }
 
@@ -510,6 +540,8 @@ export class PermissionCoordinator {
     }
     if (writeDecision === "prompt") {
       await this.assertSandboxPermission({ kind: "write", target: targetPath, meta });
+    } else {
+      this.recordAudit("write", targetPath, "allowed", "allowWrite");
     }
   }
 
@@ -535,6 +567,8 @@ export class PermissionCoordinator {
     for (const domain of domains) {
       if (!domainIsAllowed(domain, this.effectiveAllowances(config).domains)) {
         await this.assertSandboxPermission({ kind: "domain", target: domain, meta });
+      } else {
+        this.recordAudit("domain", domain, "allowed", "allowedDomains");
       }
     }
   }
@@ -561,6 +595,13 @@ export class PermissionCoordinator {
     }
     if (!domainIsAllowed(domain, this.effectiveAllowances(config).domains)) {
       await this.assertSandboxPermission({ kind: "domain", target: domain, meta });
+    } else {
+      this.recordAudit(
+        "domain",
+        port ? `${domain}:${port}` : domain,
+        "allowed",
+        "allowedDomains",
+      );
     }
   }
 

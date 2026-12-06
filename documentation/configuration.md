@@ -52,6 +52,8 @@ See [`sandbox.json`](../sandbox.json) for an example configuration.
       ".opencode/opencode.json",
       ".opencode/opencode.jsonc",
       "~/.config/opencode/sandbox.json",
+      "~/.config/opencode/sandbox-audit.jsonl",
+      "~/.config/opencode/sandbox-audit.jsonl.1",
       "~/.config/opencode/opencode.json",
       "~/.config/opencode/opencode.jsonc"
     ]

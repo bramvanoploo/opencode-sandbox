@@ -1,6 +1,6 @@
 import { Rpc } from "@opencode/plugin/rpc";
 import type { PersistScope } from "./config.js";
-import type { AuditEntry } from "./permissions.js";
+import type { AuditEntry } from "./audit-log.js";
 
 export type { AuditEntry, PersistScope };
 
@@ -40,6 +40,8 @@ export interface SandboxStatusPayload {
   summary: string;
   details: string;
   auditLog: AuditEntry[];
+  logPath?: string;
+  logExists?: boolean;
   settings: SandboxSettingsSnapshot;
   globalSettings: SandboxSettingsSnapshot;
 }
@@ -128,6 +130,8 @@ export const SandboxRpc = Rpc.define({
               additionalProperties: false,
             },
           },
+          logPath: { type: "string" },
+          logExists: { type: "boolean" },
           settings: SETTINGS_SNAPSHOT_SCHEMA,
           globalSettings: SETTINGS_SNAPSHOT_SCHEMA,
         },
@@ -186,6 +190,18 @@ export const SandboxRpc = Rpc.define({
           message: { type: "string" },
         },
         required: ["cleared", "message"],
+        additionalProperties: false,
+      },
+    },
+    clearLog: {
+      input: { type: "object", additionalProperties: false },
+      output: {
+        type: "object",
+        properties: {
+          ok: { type: "boolean" },
+          message: { type: "string" },
+        },
+        required: ["ok", "message"],
         additionalProperties: false,
       },
     },

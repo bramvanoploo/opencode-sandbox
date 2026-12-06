@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -107,6 +108,8 @@ export const DEFAULT_CONFIG: SandboxConfig = {
       ".opencode/opencode.json",
       ".opencode/opencode.jsonc",
       "~/.config/opencode/sandbox.json",
+      "~/.config/opencode/sandbox-audit.jsonl",
+      "~/.config/opencode/sandbox-audit.jsonl.1",
       "~/.config/opencode/opencode.json",
       "~/.config/opencode/opencode.jsonc",
     ],
@@ -199,6 +202,10 @@ const PROJECT_SAFETY_OVERRIDES = {
     "allowBrowserProcess",
     "allowAppleEvents",
     "ignoreViolations",
+    "seccomp",
+    "bwrapPath",
+    "socatPath",
+    "windows",
   ],
   network: [
     "disabled",
@@ -212,6 +219,10 @@ const PROJECT_SAFETY_OVERRIDES = {
     "socksProxyPort",
     "mitmProxy",
     "sshProxy",
+    "parentProxy",
+    "tlsTerminate",
+    "filterRequest",
+    "strictAllowlist",
   ],
   filesystem: ["disabled", "denyMandatoryCwdFiles"],
 } as const;
@@ -235,6 +246,7 @@ const PROJECT_SAFETY_VALUE_RULES: Record<string, unknown[] | undefined> = {
   enableWeakerNetworkIsolation: [false],
   allowBrowserProcess: [false],
   allowAppleEvents: [false],
+  strictAllowlist: [true],
 };
 
 /**
@@ -411,6 +423,7 @@ function parseConfig(configPath: string): SandboxConfigFile {
 }
 
 // getConfig() re-reads on every tool call; report each distinct parse failure once.
+const MAX_REPORTED_ISSUES = 256;
 const reportedConfigIssues = new Set<string>();
 
 function readJsonConfig(configPath: string, warn: boolean, issues?: string[]): SandboxConfigFile {
@@ -423,6 +436,7 @@ function readJsonConfig(configPath: string, warn: boolean, issues?: string[]): S
       error instanceof Error ? error.message : String(error)
     }`;
     if (reportedConfigIssues.has(issue)) return {};
+    if (reportedConfigIssues.size >= MAX_REPORTED_ISSUES) reportedConfigIssues.clear();
     reportedConfigIssues.add(issue);
     console.error(`[opencode-sandbox] Warning: ${issue}`);
     issues?.push(issue);
@@ -485,6 +499,25 @@ export function sanitizePluginOptions(
   return { config: pruned, ignored };
 }
 
+interface CachedConfigEntry {
+  sig: string;
+  pluginOptions: Record<string, unknown> | undefined;
+  config: SandboxConfig;
+  ignored: string[];
+}
+
+const MAX_CONFIG_CACHE_ENTRIES = 16;
+const configCache = new Map<string, CachedConfigEntry>();
+
+function fileStatSignature(filePath: string): string {
+  try {
+    const st = statSync(filePath, { bigint: true });
+    return `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+  } catch {
+    return "missing";
+  }
+}
+
 export function loadConfig(
   cwd: string,
   pluginOptions?: Record<string, unknown>,
@@ -492,28 +525,49 @@ export function loadConfig(
   configIssues?: string[],
 ): SandboxConfig {
   const { globalPath, projectPath } = getConfigPaths(cwd);
+  const cacheKey = `${globalPath}\0${projectPath}`;
+  const sig = `${fileStatSignature(globalPath)}|${fileStatSignature(projectPath)}`;
+  const cached = configCache.get(cacheKey);
+  if (cached && cached.sig === sig && cached.pluginOptions === pluginOptions) {
+    if (ignoredSafetyOverrides) {
+      for (const key of cached.ignored) pushUnique(ignoredSafetyOverrides, key);
+    }
+    return cached.config;
+  }
+
   const globalConfig = readJsonConfig(globalPath, true, configIssues);
   const allowProject = globalConfig.loadProjectConfig !== false;
   const projectConfig = allowProject ? readJsonConfig(projectPath, true, configIssues) : {};
   const { config: pluginConfig, ignored: pluginIgnored } = sanitizePluginOptions(pluginOptions);
-  if (ignoredSafetyOverrides) {
-    for (const key of pluginIgnored) pushUnique(ignoredSafetyOverrides, key);
-  }
-  return mergeConfigLayers(
+  const entryIgnored = [...pluginIgnored];
+  const merged = mergeConfigLayers(
     DEFAULT_CONFIG,
     globalConfig,
     projectConfig,
     pluginConfig,
-    ignoredSafetyOverrides,
+    entryIgnored,
   );
+  if (ignoredSafetyOverrides) {
+    for (const key of entryIgnored) pushUnique(ignoredSafetyOverrides, key);
+  }
+  if (configCache.size >= MAX_CONFIG_CACHE_ENTRIES) {
+    const oldest = configCache.keys().next().value;
+    if (oldest !== undefined) configCache.delete(oldest);
+  }
+  configCache.set(cacheKey, { sig, pluginOptions, config: merged, ignored: entryIgnored });
+  return merged;
 }
 
 function writeConfigFile(configPath: string, config: SandboxConfigFile): void {
   const dir = dirname(configPath);
   mkdirSync(dir, { recursive: true });
-  const tempPath = join(dir, `.${basename(configPath)}.${process.pid}.${Date.now()}.tmp`);
+  const tempPath = join(dir, `.${basename(configPath)}.${process.pid}.${randomUUID()}.tmp`);
   try {
-    writeFileSync(tempPath, JSON.stringify(config, null, 2) + "\n", "utf-8");
+    writeFileSync(tempPath, JSON.stringify(config, null, 2) + "\n", {
+      encoding: "utf-8",
+      mode: 0o600,
+      flag: "wx",
+    });
     renameSync(tempPath, configPath);
   } catch (error) {
     try {

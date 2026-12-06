@@ -14,6 +14,6 @@ When a tool attempts a read, write, or network domain access:
 
 ## Audit Log
 
-The plugin keeps an in-memory ring buffer of the last **25** blocked or prompted accesses (`denied`, `once`, `always`, `rejected`) for the current session:
-- View the log via `/sandbox` in chat.
-- View the **Recent Access Log** in OpenCode Desktop by clicking the Sandbox pill → **View rules & audit log** (or running **Sandbox status & audit log** from the command palette).
+The plugin records both **allowed** actions (`allowed`, `once`, `always`, and OS-sandboxed `shell` commands) and **blocked** actions (`denied`, `rejected`) in a bounded in-memory ring buffer (200 entries) and flushes asynchronously to `~/.config/opencode/sandbox-audit.jsonl` (rotated at 256 KB with at most 1 backup file so disk usage stays bounded without slowing down tool calls):
+- View recent activity via `/sandbox` or filter history via `/sandbox-log [allowed|blocked|shell|clear]` in chat.
+- View the **Activity Log** in OpenCode Desktop via the Sandbox pill → **View activity log** (or **Sandbox activity log** in the command palette).

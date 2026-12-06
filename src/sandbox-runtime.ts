@@ -198,9 +198,16 @@ export async function wrapShellCommand(
     throw new Error(`Working directory does not exist: ${cwd}`);
   }
   const socksProxyPort = sshProxy ? manager.getSocksProxyPort() : undefined;
+  const validSocksPort =
+    typeof socksProxyPort === "number" &&
+    Number.isInteger(socksProxyPort) &&
+    socksProxyPort >= 1 &&
+    socksProxyPort <= 65535
+      ? socksProxyPort
+      : undefined;
   const sshProxyCommand =
-    process.platform === "darwin" && socksProxyPort !== undefined
-      ? `ssh() { /usr/bin/ssh -o 'ProxyCommand=/usr/bin/nc -X 5 -x localhost:${socksProxyPort} %h %p' "$@"; }; `
+    process.platform === "darwin" && validSocksPort !== undefined
+      ? `ssh() { /usr/bin/ssh -o 'ProxyCommand=/usr/bin/nc -X 5 -x localhost:${validSocksPort} %h %p' "$@"; }; `
       : "";
   return manager.wrapWithSandbox(`${sshProxyCommand}${command}`, shellPath);
 }

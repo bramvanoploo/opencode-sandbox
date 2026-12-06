@@ -1341,6 +1341,14 @@ test("allowedPorts enforces port filtering via askCallback and validates updateS
     ignoreViolations: ["git: /tmp"],
   })) as { ok: boolean };
   assert.equal(validIgnore.ok, true);
+
+  // /sandbox-log filters allowed/blocked/shell entries and clearLog clears the log.
+  await h.registeredCommands.get("sandbox-log")!.execute({ sessionID: "s1", prompt: "blocked" });
+  assert.ok(h.syntheticMessages.at(-1)?.text.includes("github.com:8443"));
+  const cleared = (await h.rpcHandlers.get("clearLog")!()) as { ok: boolean };
+  assert.equal(cleared.ok, true);
+  const statusAfterClear = (await h.rpcHandlers.get("status")!()) as any;
+  assert.equal(statusAfterClear.auditLog.length, 0);
 });
 
 test("enabling after enabled:false startup enforces hooks, read-only blocks write request_access, and updateSettings surfaces enable errors", async (t) => {
@@ -1700,4 +1708,44 @@ test("createProjectConfig writes an empty project sandbox.json once and never ov
   assert.equal(second.path, configPath);
   assert.equal(readFileSync(configPath, "utf-8"), '{"enabled": true}\n');
   assert.equal((await h.rpcHandlers.get("status")!({})).projectConfigExists, true);
+});
+
+test("security hardening: webfetch fail-closed parsing, askCallback deniedDomains, and __proto__ ignoreViolations", async (t) => {
+  const { projectDir } = setupTempEnv(t);
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({
+      network: {
+        allowedDomains: ["evil.example", "ok.example"],
+        deniedDomains: ["evil.example"],
+        allowedPorts: [443],
+      },
+    }),
+  );
+
+  const h = createHarness(projectDir);
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  // Schemeless denied host and malformed URL must fail closed instead of bypassing webfetch checks.
+  await assert.rejects(
+    () => h.runToolBefore("webfetch", { url: "evil.example/secret" }, "call_wf_schemeless"),
+    /deniedDomains/,
+  );
+  await assert.rejects(
+    () => h.runToolBefore("webfetch", { url: "http://[" }, "call_wf_malformed"),
+    /could not be parsed and was blocked/,
+  );
+
+  // askCallback enforces deniedDomains even if also listed in allowedDomains.
+  assert.equal(await h.state.askCallback!({ host: "evil.example", port: 443 }), false);
+  assert.equal(await h.state.askCallback!({ host: "ok.example", port: 443 }), true);
+
+  // updateSettings rejects __proto__ in ignoreViolations.
+  const protoIgnore = (await h.rpcHandlers.get("updateSettings")!({
+    scope: "global",
+    ignoreViolations: ["__proto__: /tmp"],
+  })) as { ok: boolean; message: string };
+  assert.equal(protoIgnore.ok, false);
+  assert.ok(protoIgnore.message.includes("Invalid ignoreViolations"));
 });

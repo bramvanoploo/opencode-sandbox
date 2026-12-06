@@ -56,6 +56,8 @@ const DEFAULT_STATUS: SandboxStatusPayload = {
   summary: "Checking sandbox status...",
   details: "",
   auditLog: [],
+  logPath: "",
+  logExists: false,
   settings: DEFAULT_SETTINGS_SNAPSHOT,
   globalSettings: DEFAULT_SETTINGS_SNAPSHOT,
 };
@@ -105,12 +107,18 @@ function parseAuditLog(value: unknown): AuditEntry[] {
   return value.filter(isRecord).map((entry) => ({
     timestamp: typeof entry.timestamp === "number" ? entry.timestamp : Date.now(),
     kind:
-      entry.kind === "read" || entry.kind === "write" || entry.kind === "domain"
+      entry.kind === "read" ||
+      entry.kind === "write" ||
+      entry.kind === "domain" ||
+      entry.kind === "shell"
         ? entry.kind
         : "read",
     target: typeof entry.target === "string" ? entry.target : "",
     action:
-      entry.action === "once" || entry.action === "always" || entry.action === "rejected"
+      entry.action === "allowed" ||
+      entry.action === "once" ||
+      entry.action === "always" ||
+      entry.action === "rejected"
         ? entry.action
         : "denied",
     ...(typeof entry.detail === "string" ? { detail: entry.detail } : {}),
@@ -164,15 +172,22 @@ function parseStatusResponse(raw: Record<string, unknown>): SandboxStatusPayload
     summary: typeof raw.summary === "string" ? raw.summary : "",
     details: typeof raw.details === "string" ? raw.details : "",
     auditLog: parseAuditLog(raw.auditLog),
+    logPath: typeof raw.logPath === "string" ? raw.logPath : "",
+    logExists: raw.logExists === true,
     settings: parseSettingsSnapshot(rawSettings),
     globalSettings: parseSettingsSnapshot(rawGlobal),
   };
 }
 
+function isAllowedAction(action: AuditEntry["action"]): boolean {
+  return action === "allowed" || action === "once" || action === "always";
+}
+
 function formatAuditLines(entries: AuditEntry[]): string {
-  if (entries.length === 0) return "No blocked or prompted accesses recorded in this session.";
+  if (entries.length === 0) return "No sandbox activity recorded yet.";
   return entries
-    .slice(-15)
+    .slice(-10)
+    .reverse()
     .map((entry) => {
       const time = new Date(entry.timestamp).toLocaleTimeString();
       return `${time} [${entry.action}] ${entry.kind} ${entry.target}${entry.detail ? ` (${entry.detail})` : ""}`;
@@ -513,8 +528,203 @@ export default Plugin.define({
       );
     };
 
-    const openStatusDialog = (): void => {
+    const clearAuditLog = () =>
+      runAction("clear sandbox log", async () => {
+        await ctx.client.rpc(SandboxRpc).clearLog({}, rpcOptions());
+        if (!ctx.signal.aborted) {
+          setStatus((prev) => ({ ...prev, auditLog: [] }));
+        }
+      });
+
+    const ActivityLogViewer = (props: { showRefresh?: boolean }) => {
+      const [logFilter, setLogFilter] = createSignal<"all" | "allowed" | "blocked" | "shell">("all");
+      const [keyword, setKeyword] = createSignal("");
+      const filteredLog = () => {
+        const entries = [...status().auditLog].reverse();
+        const filter = logFilter();
+        const query = keyword().trim().toLowerCase();
+        return entries.filter((e) => {
+          if (filter === "allowed" && !isAllowedAction(e.action)) return false;
+          if (filter === "blocked" && isAllowedAction(e.action)) return false;
+          if (filter === "shell" && e.kind !== "shell") return false;
+          if (!query) return true;
+          return (
+            e.target.toLowerCase().includes(query) ||
+            e.kind.toLowerCase().includes(query) ||
+            e.action.toLowerCase().includes(query) ||
+            (e.detail ?? "").toLowerCase().includes(query)
+          );
+        });
+      };
+
+      return (
+        <div style={{ display: "flex", "flex-direction": "column", gap: "8px", width: "100%" }}>
+          <div
+            style={{
+              display: "flex",
+              "justify-content": "space-between",
+              "align-items": "center",
+              "flex-wrap": "wrap",
+              gap: "8px",
+            }}
+          >
+            <div style={{ display: "flex", gap: "6px", "flex-wrap": "wrap" }}>
+              <ctx.ui.Button
+                variant={logFilter() === "all" ? "contrast" : "neutral"}
+                size="small"
+                onClick={() => setLogFilter("all")}
+              >
+                {`All (${status().auditLog.length})`}
+              </ctx.ui.Button>
+              <ctx.ui.Button
+                variant={logFilter() === "allowed" ? "contrast" : "neutral"}
+                size="small"
+                onClick={() => setLogFilter("allowed")}
+              >
+                {`Allowed (${status().auditLog.filter((e) => isAllowedAction(e.action)).length})`}
+              </ctx.ui.Button>
+              <ctx.ui.Button
+                variant={logFilter() === "blocked" ? "contrast" : "neutral"}
+                size="small"
+                onClick={() => setLogFilter("blocked")}
+              >
+                {`Blocked (${status().auditLog.filter((e) => !isAllowedAction(e.action)).length})`}
+              </ctx.ui.Button>
+              <ctx.ui.Button
+                variant={logFilter() === "shell" ? "contrast" : "neutral"}
+                size="small"
+                onClick={() => setLogFilter("shell")}
+              >
+                {`Shell (${status().auditLog.filter((e) => e.kind === "shell").length})`}
+              </ctx.ui.Button>
+            </div>
+            <div style={{ display: "flex", gap: "6px", "align-items": "center" }}>
+              {props.showRefresh ? (
+                <ctx.ui.Button
+                  variant="neutral"
+                  size="small"
+                  disabled={busy()}
+                  onClick={() => void refreshStatus(true)}
+                >
+                  Refresh
+                </ctx.ui.Button>
+              ) : null}
+              <ctx.ui.Button
+                variant="ghost"
+                size="small"
+                disabled={busy() || status().auditLog.length === 0}
+                onClick={() => void clearAuditLog()}
+              >
+                Clear log
+              </ctx.ui.Button>
+            </div>
+          </div>
+          <div style={{ width: "100%", "max-width": "420px" }}>
+            <ctx.ui.TextInput
+              label="Filter sandbox log"
+              placeholder="Filter by keyword..."
+              value={keyword()}
+              onInput={setKeyword}
+            />
+          </div>
+          {status().logPath ? (
+            <div
+              style={{
+                display: "flex",
+                "align-items": "center",
+                "justify-content": "space-between",
+                gap: "8px",
+                "flex-wrap": "wrap",
+              }}
+            >
+              <div
+                style={{
+                  "font-size": "11px",
+                  opacity: "0.7",
+                  "font-family": ctx.appearance.font("mono"),
+                  "word-break": "break-all",
+                }}
+              >
+                {`Log file: ${status().logPath}`}
+              </div>
+              <ctx.ui.Button
+                variant="ghost"
+                size="small"
+                onClick={() => ctx.links.open({ href: status().logPath!, exact: true })}
+              >
+                Open log file
+              </ctx.ui.Button>
+            </div>
+          ) : null}
+          <div
+            style={{
+              "max-height": "340px",
+              "overflow-y": "auto",
+              display: "flex",
+              "flex-direction": "column",
+              gap: "4px",
+              padding: "8px",
+              background: "rgba(128, 128, 128, 0.05)",
+              border: "1px solid var(--border-weak-base, rgba(128,128,128,0.22))",
+              "border-radius": "6px",
+            }}
+          >
+            {filteredLog().length === 0 ? (
+              <div style={{ opacity: "0.6", "font-size": "12px", padding: "4px 0" }}>
+                No matching sandbox log entries.
+              </div>
+            ) : (
+              <For each={filteredLog()}>
+                {(entry) => {
+                  const allowed = isAllowedAction(entry.action);
+                  return (
+                    <div
+                      style={{
+                        display: "flex",
+                        "align-items": "baseline",
+                        gap: "8px",
+                        "font-family": ctx.appearance.font("mono"),
+                        "font-size": "12px",
+                        padding: "3px 4px",
+                        "border-bottom": "1px solid rgba(128,128,128,0.12)",
+                      }}
+                    >
+                      <span style={{ opacity: "0.6", "flex-shrink": "0" }}>
+                        {new Date(entry.timestamp).toLocaleTimeString()}
+                      </span>
+                      <span
+                        style={{
+                          color: allowed ? "#3f8f5b" : "#b94a48",
+                          "font-weight": "600",
+                          "flex-shrink": "0",
+                        }}
+                      >
+                        {entry.action}
+                      </span>
+                      <span style={{ opacity: "0.75", "flex-shrink": "0" }}>
+                        {entry.kind}
+                      </span>
+                      <span style={{ "word-break": "break-all", flex: "1" }}>
+                        {entry.target}
+                      </span>
+                      {entry.detail ? (
+                        <span style={{ opacity: "0.65", "flex-shrink": "0" }}>
+                          {entry.detail}
+                        </span>
+                      ) : null}
+                    </div>
+                  );
+                }}
+              </For>
+            )}
+          </div>
+        </div>
+      );
+    };
+
+    const openStatusDialog = (initialTab: "overview" | "log" = "overview"): void => {
       void refreshStatus(true);
+      const [activeTab, setActiveTab] = createSignal<"overview" | "log">(initialTab);
       ctx.dialogs.open((dialog) => (
         <ctx.ui.Dialog
           title={
@@ -565,15 +775,37 @@ export default Plugin.define({
           }
         >
           <div style={{ display: "flex", "flex-direction": "column", gap: "12px" }}>
-            <pre style={preStyle}>
-              {status().details || "No sandbox status details available."}
-            </pre>
-            <div>
-              <div style={{ "font-weight": "600", "margin-bottom": "4px" }}>
-                Recent Access Log
-              </div>
-              <pre style={preStyle}>{formatAuditLines(status().auditLog)}</pre>
+            <div style={{ display: "flex", gap: "8px", "align-items": "center" }}>
+              <ctx.ui.Button
+                variant={activeTab() === "overview" ? "contrast" : "ghost"}
+                size="small"
+                onClick={() => setActiveTab("overview")}
+              >
+                Overview
+              </ctx.ui.Button>
+              <ctx.ui.Button
+                variant={activeTab() === "log" ? "contrast" : "ghost"}
+                size="small"
+                onClick={() => setActiveTab("log")}
+              >
+                {`Activity Log (${status().auditLog.length})`}
+              </ctx.ui.Button>
             </div>
+            {activeTab() === "overview" ? (
+              <>
+                <pre style={preStyle}>
+                  {status().details || "No sandbox status details available."}
+                </pre>
+                <div>
+                  <div style={{ "font-weight": "600", "margin-bottom": "4px" }}>
+                    Recent Activity
+                  </div>
+                  <pre style={preStyle}>{formatAuditLines(status().auditLog)}</pre>
+                </div>
+              </>
+            ) : (
+              <ActivityLogViewer />
+            )}
           </div>
         </ctx.ui.Dialog>
       ));
@@ -645,10 +877,17 @@ export default Plugin.define({
               : []),
             {
               id: "status",
-              label: "View rules & audit log",
+              label: "View rules & status",
               icon: "info",
               detail: pillDetail(current),
-              run: () => openStatusDialog(),
+              run: () => openStatusDialog("overview"),
+            },
+            {
+              id: "log",
+              label: "View activity log",
+              icon: "file-document",
+              detail: `${current.auditLog.length} entries`,
+              run: () => openStatusDialog("log"),
             },
             {
               id: "settings",
@@ -989,6 +1228,13 @@ export default Plugin.define({
               </div>
             </ctx.ui.SettingsRow>
           </ctx.ui.SettingsSection>
+          {status().logExists ? (
+            <ctx.ui.SettingsSection title="Activity Log">
+              <div style={{ padding: "16px", width: "100%", "box-sizing": "border-box" }}>
+                <ActivityLogViewer showRefresh />
+              </div>
+            </ctx.ui.SettingsSection>
+          ) : null}
         </ctx.ui.SettingsLayout>
       ),
     });
@@ -1029,7 +1275,16 @@ export default Plugin.define({
       description: "Show sandbox configuration, rules, and recent access log",
       group: "Sandbox",
       section: "session",
-      run: () => openStatusDialog(),
+      run: () => openStatusDialog("overview"),
+    });
+
+    ctx.add(Command, {
+      id: "log",
+      title: "Sandbox activity log",
+      description: "View allowed, blocked, and OS-sandboxed actions",
+      group: "Sandbox",
+      section: "session",
+      run: () => openStatusDialog("log"),
     });
 
     ctx.add(Command, {

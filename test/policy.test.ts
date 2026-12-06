@@ -215,3 +215,15 @@ test("findMalformedGlobPatterns flags only the patterns that fail to compile", (
   // Patterns without a glob star are literal paths, never "malformed".
   assert.deepEqual(findMalformedGlobPatterns(["secrets/[z-a]"], "/proj"), []);
 });
+
+test("domainIsAllowed normalizes trailing-dot FQDNs and rejects empty wildcards", () => {
+  assert.equal(domainIsAllowed("evil.com.", ["evil.com"]), true);
+  assert.equal(domainIsAllowed("sub.evil.com.", ["*.evil.com"]), true);
+  assert.equal(domainIsAllowed("anything.com", ["*."]), false);
+});
+
+test("compileGlob rejects pathological recursive wildcards (ReDoS protection)", () => {
+  const pathological = Array.from({ length: 10 }, (_, i) => `**/d${i}`).join("/") + "/file.txt";
+  assert.deepEqual(findMalformedGlobPatterns([pathological], "/proj"), [pathological]);
+  assert.equal(matchesPattern("/proj/d0/d1/file.txt", [pathological], "/proj"), false);
+});

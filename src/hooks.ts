@@ -66,12 +66,29 @@ function webfetchUrlTarget(
 ): { host: string; port: number } | undefined {
   const raw =
     input && typeof input === "object" ? (input as { url?: unknown }).url : undefined;
-  if (typeof raw !== "string" || raw.trim() === "") return undefined;
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (trimmed === "") return undefined;
   let url: URL;
   try {
-    url = new URL(raw);
+    url = new URL(trimmed);
   } catch {
-    return undefined;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+      throw new ToolError({
+        message: `Sandbox: webfetch URL "${trimmed}" could not be parsed and was blocked.`,
+      });
+    }
+    try {
+      url = new URL(`https://${trimmed}`);
+    } catch {
+      throw new ToolError({
+        message: `Sandbox: webfetch URL "${trimmed}" could not be parsed and was blocked.`,
+      });
+    }
+  }
+  if (!url.hostname) {
+    throw new ToolError({
+      message: `Sandbox: webfetch URL "${trimmed}" could not be parsed and was blocked.`,
+    });
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     throw new ToolError({
@@ -105,6 +122,9 @@ function extractPathArg(input: unknown): string | undefined {
   const record = input as Record<string, unknown>;
   if (typeof record.path === "string" && record.path.trim() !== "") return record.path;
   if (typeof record.filePath === "string" && record.filePath.trim() !== "") return record.filePath;
+  if (typeof record.file_path === "string" && record.file_path.trim() !== "") {
+    return record.file_path;
+  }
   return undefined;
 }
 
@@ -225,6 +245,43 @@ export function registerCommands(ctx: PluginContext, rt: SandboxHooksRuntime) {
           "Sandbox",
         );
         await sendSynthetic(sessionID, `${details}${auditLines.join("\n")}`);
+      },
+    });
+
+    editor.add({
+      name: "sandbox-log",
+      description: "Show sandbox activity log (optional: allowed | blocked | shell | clear)",
+      execute: async ({ sessionID, prompt }) => {
+        const arg = commandPromptText(prompt).toLowerCase();
+        if (arg === "clear") {
+          await rt.permissions.clearAuditLog();
+          const msg = "Cleared sandbox activity log.";
+          await rt.emitNotify("info", msg, "Sandbox");
+          await sendSynthetic(sessionID, msg);
+          return;
+        }
+        const entries = rt.permissions.getAuditLog();
+        const filtered =
+          arg === "allowed"
+            ? entries.filter((e) => e.action === "allowed" || e.action === "once" || e.action === "always")
+            : arg === "blocked"
+              ? entries.filter((e) => e.action === "denied" || e.action === "rejected")
+              : arg === "shell"
+                ? entries.filter((e) => e.kind === "shell")
+                : entries;
+        const lines =
+          filtered.length > 0
+            ? filtered
+                .slice(-30)
+                .reverse()
+                .map(
+                  (e) =>
+                    `${new Date(e.timestamp).toLocaleTimeString()} [${e.action}] ${e.kind} ${e.target}${e.detail ? ` (${e.detail})` : ""}`,
+                )
+            : ["No matching sandbox activity entries."];
+        const logPath = rt.permissions.getAuditLogPath();
+        const header = logPath ? `Sandbox activity log (${logPath}):` : "Sandbox activity log:";
+        await sendSynthetic(sessionID, `${header}\n${lines.join("\n")}`);
       },
     });
 
@@ -474,6 +531,10 @@ export async function registerExecutionHooks(ctx: PluginContext, rt: SandboxHook
         ) {
           rt.sessionCwds.delete(event.sessionID);
         } else if (typeof out.cwd === "string" && out.cwd.trim() !== "") {
+          if (rt.sessionCwds.size >= 500 && !rt.sessionCwds.has(event.sessionID)) {
+            const oldest = rt.sessionCwds.keys().next().value;
+            if (oldest !== undefined) rt.sessionCwds.delete(oldest);
+          }
           rt.sessionCwds.set(
             event.sessionID,
             canonicalizePath(out.cwd, rt.permissions.defaultCwd),
@@ -538,6 +599,7 @@ export async function registerExecutionHooks(ctx: PluginContext, rt: SandboxHook
     if (supportsNodeEnvProxy(rt.nodeVersion)) {
       event.env.NODE_USE_ENV_PROXY ??= "1";
     }
+    const originalCommand = event.command;
     event.command = await wrapShellCommand(
       rt.sandboxManager,
       event.command,
@@ -545,6 +607,7 @@ export async function registerExecutionHooks(ctx: PluginContext, rt: SandboxHook
       event.shell,
       config.network?.sshProxy !== false,
     );
+    rt.permissions.recordShellSandboxed(originalCommand);
   });
 
   return [toolBeforeReg, toolAfterReg, shellHookReg] as const;

@@ -60,7 +60,9 @@ function loadGuiPlugin() {
       };
       return {
         template: () => () => createMockNode(),
-        insert: () => {},
+        insert: (_parent: unknown, accessor: unknown) => {
+          if (typeof accessor === "function") accessor();
+        },
         createComponent: (comp: unknown, props: Record<string, any>) => {
           renderedComponents.push({ comp, props });
           if (props && typeof props === "object" && "children" in props) {
@@ -71,10 +73,11 @@ function loadGuiPlugin() {
           }
           return { comp, props };
         },
-        memo: (fn: () => unknown) => fn(),
+        memo: (fn: () => unknown) => () => fn(),
         setAttribute: () => {},
         effect: (fn: (prev: any) => any, init?: any) => fn(init ?? {}),
         style: () => {},
+        setStyleProperty: () => {},
         setProperty: () => {},
       };
     }
@@ -245,6 +248,8 @@ function createGuiHarness(
                 detail: "denyWrite",
               },
             ],
+            logPath: "/home/user/.config/opencode/sandbox-audit.jsonl",
+            logExists: true,
             settings: snapshot,
             globalSettings: snapshot,
           };
@@ -269,6 +274,10 @@ function createGuiHarness(
           const cleared = sessionGrantCount;
           sessionGrantCount = 0;
           return { cleared, message: `Cleared ${cleared}` };
+        },
+        clearLog: async (_input?: unknown, options?: unknown) => {
+          rpcCalls.push({ method: "clearLog", options });
+          return { ok: true, message: "Cleared sandbox audit log" };
         },
         updateSettings: async (patch: any, options?: unknown) => {
           rpcCalls.push({ method: "updateSettings", options });
@@ -408,16 +417,31 @@ test("gui plugin registers ComposerPill, TitlebarItem, SettingsPage, Commands, a
   assert.equal(h.getStatusCalls(), prevStatusCalls + 1);
 
   void h.dialogs[0].props.footer;
-  const buttons = h.renderedComponents.filter((c) => typeof c.props?.onClick === "function");
-  assert.equal(buttons.length, 4);
-  buttons[0]!.props.onClick();
+  const dialogButtons = h.renderedComponents.filter((c) => typeof c.props?.onClick === "function");
+  const refreshBtn = dialogButtons.find((c) => c.props.children === "Refresh");
+  const enableBtn = dialogButtons.find((c) => c.props.children === "Enable sandbox");
+  const closeBtn = dialogButtons.find((c) => c.props.children === "Close");
+  assert.ok(refreshBtn && enableBtn && closeBtn);
+  refreshBtn.props.onClick();
   await new Promise((r) => setTimeout(r, 5));
   assert.equal(h.getStatusCalls(), prevStatusCalls + 2);
-  buttons[2]!.props.onClick();
+  enableBtn.props.onClick();
   await new Promise((r) => setTimeout(r, 5));
   assert.equal(h.getTitlebarItem().icon, "plugin:lockClosed");
-  buttons[3]!.props.onClick();
+  closeBtn.props.onClick();
   assert.equal(h.getClosedDialogs(), 1);
+
+  // Open Activity Log tab directly via Command and exercise Clear log.
+  const logCmd = commands.find((c) => c.id === "log");
+  assert.ok(logCmd);
+  logCmd.run();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(h.dialogs.length, 2);
+  const clearLogBtn = h.renderedComponents.find((c) => c.props?.children === "Clear log");
+  assert.ok(clearLogBtn);
+  clearLogBtn.props.onClick();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.ok(h.rpcCalls.some((c) => c.method === "clearLog"));
 
   // SettingsPage renders switches, select, and PolicyListEditor (including port validation).
   const settingsPage = h.getSettingsPage();
@@ -436,6 +460,12 @@ test("gui plugin registers ComposerPill, TitlebarItem, SettingsPage, Commands, a
     persistSelect.props.options.map((o: { value: string }) => o.value),
     ["session", "global"],
   );
+  const logSearchInput = h.renderedComponents.find(
+    (c) => c.props?.label === "Filter sandbox log",
+  );
+  assert.ok(logSearchInput);
+  logSearchInput.props.onInput("denyWrite");
+  logSearchInput.props.onInput("");
 
   const netSwitch = h.renderedComponents.find(
     (c) => c.props?.label === "Enable network sandbox",

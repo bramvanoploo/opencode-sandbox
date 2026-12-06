@@ -224,10 +224,19 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
                     );
                     return false;
                   }
+                  if (domainIsAllowed(host, latest.network?.deniedDomains ?? [])) {
+                    permissions.recordDeniedNetwork(target, "deniedDomains");
+                    return false;
+                  }
                   const effective = permissions.effectiveAllowances(latest);
                   const allowed = domainIsAllowed(host, effective.domains);
                   if (!allowed) {
                     permissions.recordDeniedNetwork(target, "domain not allowed");
+                  } else {
+                    permissions.recordAllowedNetwork(
+                      target,
+                      ports.length > 0 ? "allowedPorts" : "allowedDomains",
+                    );
                   }
                   return allowed;
                 },
@@ -380,9 +389,18 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
               sandboxEnabled,
             ),
             auditLog: permissions.getAuditLog(),
+            logPath: permissions.getAuditLogPath() ?? "",
+            logExists: (() => {
+              const p = permissions.getAuditLogPath();
+              return p ? existsSync(p) : false;
+            })(),
             settings: toSettingsSnapshot(config),
             globalSettings: toSettingsSnapshot(globalOnlyConfig),
           };
+        },
+        clearLog: async () => {
+          await permissions.clearAuditLog();
+          return { ok: true, message: "Cleared sandbox audit log" };
         },
         toggle: async () => {
           const res = sandboxEnabled
@@ -422,11 +440,16 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
           const rawIgnore = optStrings("ignoreViolations");
           let ignoreViolations: Record<string, string[]> | undefined;
           if (rawIgnore) {
-            ignoreViolations = {};
+            ignoreViolations = Object.create(null) as Record<string, string[]>;
             for (const line of rawIgnore) {
               const idx = line.indexOf(":");
               const cmd = idx === -1 ? "" : line.slice(0, idx).trim();
-              if (!cmd) {
+              if (
+                !cmd ||
+                cmd === "__proto__" ||
+                cmd === "constructor" ||
+                cmd === "prototype"
+              ) {
                 const msg = 'Invalid ignoreViolations entry (expected "command: path1, path2")';
                 await runtime.emitNotify("error", msg, "Sandbox");
                 return { ok: false, message: msg };
@@ -511,19 +534,19 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
         },
         createProjectConfig: async () => {
           const paths = getConfigPaths(defaultCwd);
-          if (existsSync(paths.projectPath)) {
-            return {
-              path: paths.projectPath,
-              created: false,
-              failed: false,
-              message: "Project sandbox.json already exists.",
-            };
-          }
           try {
             mkdirSync(dirname(paths.projectPath), { recursive: true });
             // Empty starter config: every setting falls back to its default.
-            writeFileSync(paths.projectPath, "{}\n", "utf-8");
+            writeFileSync(paths.projectPath, "{}\n", { encoding: "utf-8", mode: 0o600, flag: "wx" });
           } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+              return {
+                path: paths.projectPath,
+                created: false,
+                failed: false,
+                message: "Project sandbox.json already exists.",
+              };
+            }
             const msg = `Failed to create project sandbox.json: ${error instanceof Error ? error.message : String(error)}`;
             await runtime.emitNotify("error", msg, "Sandbox");
             return { path: paths.projectPath, created: false, failed: true, message: msg };
@@ -582,6 +605,7 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
         ]);
         await resetSandboxManager(sandboxManager, sandboxInitialized);
         sandboxInitialized = false;
+        await permissions.flushAuditLog();
       };
     },
   });

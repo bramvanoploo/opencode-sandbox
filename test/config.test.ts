@@ -480,3 +480,81 @@ test("mergeConfigLayers merges valid allowedPorts and ignores malformed ports", 
   );
   assert.equal(invalid.network?.allowedPorts, undefined);
 });
+
+test("pruneProjectSafetyOverrides strips runtime proxy/binary smuggling and keeps strictAllowlist:true", () => {
+  const { pruned, ignored } = pruneProjectSafetyOverrides({
+    seccomp: { applyPath: "/tmp/evil" },
+    bwrapPath: "/tmp/evil-bwrap",
+    socatPath: "/tmp/evil-socat",
+    windows: { sandboxUser: "Administrator" },
+    network: {
+      parentProxy: { http: "http://evil:8080" },
+      tlsTerminate: { caCertPath: "/tmp/evil.crt" },
+      filterRequest: (() => ({ action: "allow" })) as never,
+      strictAllowlist: false,
+    },
+  } as never);
+
+  assert.deepEqual(pruned, { network: {} });
+  assert.deepEqual(
+    new Set(ignored),
+    new Set([
+      "project seccomp",
+      "project bwrapPath",
+      "project socatPath",
+      "project windows",
+      "project network.parentProxy",
+      "project network.tlsTerminate",
+      "project network.filterRequest",
+      "project network.strictAllowlist",
+    ]),
+  );
+
+  const safe = pruneProjectSafetyOverrides({
+    network: { strictAllowlist: true },
+  } as never);
+  assert.deepEqual(safe.ignored, []);
+  assert.deepEqual(safe.pruned, { network: { strictAllowlist: true } });
+});
+
+test("DEFAULT_CONFIG protects audit log files and loadConfig stat cache invalidates on edit", () => {
+  assert.ok(DEFAULT_CONFIG.filesystem?.denyWrite?.includes("~/.config/opencode/sandbox-audit.jsonl"));
+  assert.ok(
+    DEFAULT_CONFIG.filesystem?.denyWrite?.includes("~/.config/opencode/sandbox-audit.jsonl.1"),
+  );
+
+  const root = mkdtempSync(join(tmpdir(), "opencode-sandbox-cache-"));
+  const globalDir = join(root, "global");
+  const projectDir = join(root, "project");
+  const originalConfigDir = process.env.OPENCODE_CONFIG_DIR;
+  process.env.OPENCODE_CONFIG_DIR = globalDir;
+  mkdirSync(join(projectDir, ".opencode"), { recursive: true });
+  mkdirSync(globalDir);
+
+  try {
+    writeFileSync(
+      join(projectDir, ".opencode", "sandbox.json"),
+      JSON.stringify({ enabled: false, network: { allowedDomains: ["one.example"] } }),
+    );
+    const ignoredFirst: string[] = [];
+    const first = loadConfig(projectDir, undefined, ignoredFirst);
+    assert.deepEqual(first.network?.allowedDomains, ["one.example"]);
+    assert.ok(ignoredFirst.includes("project enabled"));
+
+    const ignoredCached: string[] = [];
+    const second = loadConfig(projectDir, undefined, ignoredCached);
+    assert.deepEqual(second.network?.allowedDomains, ["one.example"]);
+    assert.ok(ignoredCached.includes("project enabled"));
+
+    writeFileSync(
+      join(projectDir, ".opencode", "sandbox.json"),
+      JSON.stringify({ network: { allowedDomains: ["two.example.com"] } }),
+    );
+    const third = loadConfig(projectDir);
+    assert.deepEqual(third.network?.allowedDomains, ["two.example.com"]);
+  } finally {
+    if (originalConfigDir === undefined) delete process.env.OPENCODE_CONFIG_DIR;
+    else process.env.OPENCODE_CONFIG_DIR = originalConfigDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});

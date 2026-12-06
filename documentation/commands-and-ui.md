@@ -2,7 +2,8 @@
 
 ## Slash Commands
 
-- `/sandbox` — show current sandbox configuration, session grants, and recent access log
+- `/sandbox` — show current sandbox configuration, session grants, and recent activity
+- `/sandbox-log [allowed|blocked|shell|clear]` — inspect or clear the persistent sandbox activity log (`~/.config/opencode/sandbox-audit.jsonl`)
 - `/sandbox-enable` — enable the sandbox for this session
 - `/sandbox-disable` — disable the sandbox for this session
 - `/sandbox-readonly` — toggle temporary read-only mode (blocks all file and OS shell writes for this session without editing `sandbox.json`)
@@ -17,11 +18,11 @@
 
 ## OpenCode Desktop Integration
 
-- **Composer Pill**: displays `Sandbox`, `Read-only`, or `Sandbox off` (plus `· N temp` when session grants are active) with quick actions to toggle sandboxing, toggle read-only mode, clear session grants, view rules & audit log, open Settings, or open project/global `sandbox.json`.
+- **Composer Pill**: displays `Sandbox`, `Read-only`, or `Sandbox off` (plus `· N temp` when session grants are active) with quick actions to toggle sandboxing, toggle read-only mode, clear session grants, view rules & status, open the activity log, open Settings, or open project/global `sandbox.json`.
 - **Titlebar Button**: lock pill showing active/busy state that toggles the sandbox on click.
-- **Status & Audit Log Dialog**: shows active rules and the recent access log, with **Refresh**, **Read-only**, **Clear grants**, **Enable/Disable**, and **Close** actions.
-- **Settings Page (`Settings → Sandbox`)**: configure global `sandbox.json` runtime options (`Enable sandbox`, `Enable network sandbox`, `Enable filesystem sandbox`, `Sandbox user shell`, `Persist Allow always to` with `Session only` default or `Global`), manage `Allowed domains`, `Denied domains`, `Allowed ports`, Unix sockets, read/write rules, and `Ignore violations`, and open config files.
-- **Command Palette & Shortcut**: `Alt+S` toggles the sandbox; commands are registered for toggle, read-only mode, clear session grants, status & audit log, and settings.
+- **Status & Activity Log Dialog**: shows active rules and a filterable **Activity Log** tab (`All`, `Allowed`, `Blocked`, `Shell`, keyword search, **Open log file**, **Clear log**) backed by the bounded log file, with **Refresh**, **Read-only**, **Clear grants**, **Enable/Disable**, and **Close** actions.
+- **Settings Page (`Settings → Sandbox`)**: configure global `sandbox.json` runtime options (`Enable sandbox`, `Enable network sandbox`, `Enable filesystem sandbox`, `Sandbox user shell`, `Persist Allow always to` with `Session only` default or `Global`), manage `Allowed domains`, `Denied domains`, `Allowed ports`, Unix sockets, read/write rules, and `Ignore violations`, inspect/filter the **Activity Log** (shown once a log file exists) by category or keyword, and open config/log files.
+- **Command Palette & Shortcut**: `Alt+S` toggles the sandbox; commands are registered for toggle, read-only mode, clear session grants, status & audit log, activity log, and settings.
 
 ## Startup & Optional Agent Tools
 
