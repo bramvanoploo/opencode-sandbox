@@ -9,7 +9,7 @@ import {
   type IconName,
 } from "@opencode/plugin/gui";
 import { createEffect, createSignal, For, type JSX } from "solid-js";
-import type { CompanionPluginId, CompanionPluginStatus, TriadPluginId } from "./companions.js";
+import type { CompanionPluginId, CompanionPluginStatus, PluginUpdateInfo, TriadPluginId } from "./companions.js";
 import {
   DEFAULT_SETTINGS_SNAPSHOT,
   extractNotifyPayload,
@@ -144,45 +144,235 @@ function summarizeAuditCounts(entries: AuditEntry[]) {
   return { all: entries.length, allowed, blocked, shell };
 }
 
-const STATUS_COLORS = {
+const PALETTE = {
   safe: { color: "#3f8f5b", rgb: "63, 143, 91" },
   caution: { color: "#c28a2b", rgb: "194, 138, 43" },
-  open: { color: "#d0605e", rgb: "185, 74, 72" },
+  danger: { color: "#d0605e", rgb: "185, 74, 72" },
+  info: { color: "#8a99ad", rgb: "130, 145, 165" },
 } as const;
 
 const ACTIVITY_OUTCOME_STYLES = {
   blocked: {
-    bg: `rgba(${STATUS_COLORS.open.rgb}, 0.08)`,
-    border: `rgba(${STATUS_COLORS.open.rgb}, 0.25)`,
-    badge: STATUS_COLORS.open.color,
+    bg: `rgba(${PALETTE.danger.rgb}, 0.08)`,
+    border: `rgba(${PALETTE.danger.rgb}, 0.25)`,
+    badge: PALETTE.danger.color,
   },
   allowed: {
-    bg: `rgba(${STATUS_COLORS.safe.rgb}, 0.08)`,
-    border: `rgba(${STATUS_COLORS.safe.rgb}, 0.25)`,
-    badge: STATUS_COLORS.safe.color,
+    bg: `rgba(${PALETTE.safe.rgb}, 0.08)`,
+    border: `rgba(${PALETTE.safe.rgb}, 0.25)`,
+    badge: PALETTE.safe.color,
   },
 } as const;
 
 const SEGMENT_TONES = {
   safe: {
-    bg: `rgba(${STATUS_COLORS.safe.rgb}, 0.16)`,
-    border: `rgba(${STATUS_COLORS.safe.rgb}, 0.55)`,
-    color: STATUS_COLORS.safe.color,
+    bg: `rgba(${PALETTE.safe.rgb}, 0.16)`,
+    border: `rgba(${PALETTE.safe.rgb}, 0.55)`,
+    color: PALETTE.safe.color,
   },
   caution: {
-    bg: `rgba(${STATUS_COLORS.caution.rgb}, 0.16)`,
-    border: `rgba(${STATUS_COLORS.caution.rgb}, 0.55)`,
-    color: STATUS_COLORS.caution.color,
+    bg: `rgba(${PALETTE.caution.rgb}, 0.16)`,
+    border: `rgba(${PALETTE.caution.rgb}, 0.55)`,
+    color: PALETTE.caution.color,
   },
   open: {
-    bg: `rgba(${STATUS_COLORS.open.rgb}, 0.16)`,
-    border: `rgba(${STATUS_COLORS.open.rgb}, 0.55)`,
-    color: STATUS_COLORS.open.color,
+    bg: `rgba(${PALETTE.danger.rgb}, 0.16)`,
+    border: `rgba(${PALETTE.danger.rgb}, 0.55)`,
+    color: PALETTE.danger.color,
   },
   neutral: { bg: "var(--surface-raised-base)", border: "var(--border-strong-base)", color: "inherit" },
 } as const;
 
+const BADGE_TONES = {
+  safe: {
+    color: PALETTE.safe.color,
+    bg: `rgba(${PALETTE.safe.rgb}, 0.14)`,
+    border: `rgba(${PALETTE.safe.rgb}, 0.35)`,
+  },
+  caution: {
+    color: PALETTE.caution.color,
+    bg: `rgba(${PALETTE.caution.rgb}, 0.14)`,
+    border: `rgba(${PALETTE.caution.rgb}, 0.35)`,
+  },
+  danger: {
+    color: PALETTE.danger.color,
+    bg: `rgba(${PALETTE.danger.rgb}, 0.14)`,
+    border: `rgba(${PALETTE.danger.rgb}, 0.35)`,
+  },
+  neutral: {
+    color: "inherit",
+    bg: "var(--surface-raised-base)",
+    border: "var(--border-weak-base)",
+  },
+} as const;
+
+type BadgeTone = keyof typeof BADGE_TONES;
 type SegmentTone = keyof typeof SEGMENT_TONES;
+
+const ITEM_CARD_STYLE = {
+  padding: "12px",
+  "border-radius": "8px",
+  border: "1px solid var(--border-weak-base)",
+  background: "var(--surface-base)",
+} as const;
+
+function StatusBadge(props: { tone: BadgeTone; label: string; dot?: boolean }) {
+  const palette = () => BADGE_TONES[props.tone];
+  return (
+    <span
+      style={{
+        display: "inline-flex",
+        "align-items": "center",
+        gap: "5px",
+        "font-size": "11px",
+        padding: "2px 8px",
+        "border-radius": "999px",
+        color: palette().color,
+        background: palette().bg,
+        border: `1px solid ${palette().border}`,
+        "font-weight": 600,
+        "white-space": "nowrap",
+      }}
+    >
+      {props.dot ? (
+        <span
+          style={{
+            width: "6px",
+            height: "6px",
+            "border-radius": "999px",
+            background: palette().color,
+            "flex-shrink": 0,
+          }}
+        />
+      ) : null}
+      {props.label}
+    </span>
+  );
+}
+
+function InfoTip(props: { ui: GuiPluginContext["ui"]; text: string }) {
+  const icon = props.ui.Icon ? (
+    <props.ui.Icon name="info" size="small" />
+  ) : (
+    <span style={{ "font-size": "11px", "font-weight": 600 }}>?</span>
+  );
+  const trigger = (
+    <span
+      tabindex="0"
+      role="note"
+      aria-label={props.text}
+      style={{
+        display: "inline-flex",
+        "align-items": "center",
+        "justify-content": "center",
+        opacity: 0.6,
+        cursor: "help",
+        "vertical-align": "middle",
+      }}
+    >
+      {icon}
+    </span>
+  );
+  return props.ui.Tooltip ? (
+    <props.ui.Tooltip value={props.text}>{trigger}</props.ui.Tooltip>
+  ) : (
+    trigger
+  );
+}
+
+function StatPill(props: { label: string; value: string; tone?: BadgeTone; action?: JSX.Element }) {
+  const dotColor = () =>
+    props.tone && props.tone !== "neutral" ? BADGE_TONES[props.tone].color : undefined;
+  return (
+    <div
+      style={{
+        flex: "1 1 130px",
+        padding: "8px 12px",
+        "border-radius": "8px",
+        border: "1px solid var(--border-weak-base)",
+        background: "var(--surface-base)",
+        display: "flex",
+        "justify-content": "space-between",
+        "align-items": "center",
+        gap: "8px",
+      }}
+    >
+      <div style={{ display: "flex", "flex-direction": "column", gap: "2px" }}>
+        <div style={{ "font-size": "11px", opacity: 0.68 }}>{props.label}</div>
+        <div
+          style={{
+            display: "flex",
+            "align-items": "center",
+            gap: "6px",
+            "font-size": "13px",
+            "font-weight": 600,
+          }}
+        >
+          {dotColor() ? (
+            <span
+              style={{
+                width: "7px",
+                height: "7px",
+                "border-radius": "999px",
+                background: dotColor(),
+                "flex-shrink": 0,
+              }}
+            />
+          ) : null}
+          <span>{props.value}</span>
+        </div>
+      </div>
+      {props.action ?? null}
+    </div>
+  );
+}
+
+function CardHeader(props: {
+  ui: GuiPluginContext["ui"];
+  icon?: IconName;
+  title: string;
+  description?: string;
+  badge?: { tone: BadgeTone; label: string; dot?: boolean };
+  tip?: string;
+  actions?: JSX.Element;
+}) {
+  return (
+    <div
+      style={{
+        display: "flex",
+        "justify-content": "space-between",
+        "align-items": "flex-start",
+        gap: "12px",
+        "flex-wrap": "wrap",
+      }}
+    >
+      <div style={{ flex: "1 1 240px" }}>
+        <div style={{ display: "flex", "align-items": "center", gap: "8px", "flex-wrap": "wrap" }}>
+          {props.icon && props.ui.Icon ? (
+            <span style={{ display: "inline-flex", opacity: 0.85 }}>
+              <props.ui.Icon name={props.icon} size="normal" />
+            </span>
+          ) : null}
+          <div style={{ "font-weight": 600, "font-size": "14px" }}>{props.title}</div>
+          {props.badge ? (
+            <StatusBadge tone={props.badge.tone} label={props.badge.label} dot={props.badge.dot} />
+          ) : null}
+          {props.tip ? <InfoTip ui={props.ui} text={props.tip} /> : null}
+        </div>
+        {props.description ? (
+          <div style={{ "font-size": "12px", opacity: 0.72, "line-height": "1.45", "margin-top": "3px" }}>
+            {props.description}
+          </div>
+        ) : null}
+      </div>
+      {props.actions !== undefined ? (
+        <div style={{ display: "flex", gap: "6px", "align-items": "center", "flex-wrap": "wrap" }}>
+          {props.actions}
+        </div>
+      ) : null}
+    </div>
+  );
+}
 
 function SegmentedControl<T extends string>(props: {
   value: T;
@@ -194,7 +384,7 @@ function SegmentedControl<T extends string>(props: {
     <div
       style={{
         display: "inline-flex",
-        gap: "4px",
+        gap: "3px",
         padding: "2px",
         "border-radius": "8px",
         border: "1px solid var(--border-weak-base)",
@@ -209,6 +399,7 @@ function SegmentedControl<T extends string>(props: {
             <button
               type="button"
               disabled={props.disabled}
+              aria-pressed={active()}
               onClick={() => {
                 if (!active()) props.onChange(opt.value);
               }}
@@ -222,6 +413,7 @@ function SegmentedControl<T extends string>(props: {
                 opacity: active() ? 1 : 0.75,
                 "font-weight": active() ? 600 : 400,
                 cursor: props.disabled ? "default" : "pointer",
+                "white-space": "nowrap",
               }}
             >
               {opt.label}
@@ -234,20 +426,22 @@ function SegmentedControl<T extends string>(props: {
 }
 
 function SettingsCard(props: {
+  id?: string;
   border?: string;
   background?: string;
   children?: JSX.Element;
 }) {
   return (
     <div
+      id={props.id}
       style={{
         border: props.border ?? "1px solid var(--border-weak-base)",
         ...(props.background ? { background: props.background } : {}),
         "border-radius": "10px",
-        padding: "14px",
+        padding: "16px",
         display: "flex",
         "flex-direction": "column",
-        gap: "10px",
+        gap: "12px",
       }}
     >
       {props.children}
@@ -256,9 +450,12 @@ function SettingsCard(props: {
 }
 
 function SettingRow(props: {
+  ui?: GuiPluginContext["ui"];
   id?: string;
   title: string;
   description?: string;
+  tip?: string;
+  divided?: boolean;
   children?: unknown;
 }) {
   return (
@@ -271,12 +468,20 @@ function SettingRow(props: {
         "font-size": "13px",
         gap: "12px",
         "flex-wrap": "wrap",
+        ...(props.divided
+          ? { "padding-top": "10px", "border-top": "1px solid var(--border-weak-base)" }
+          : {}),
       }}
     >
       <div style={{ flex: "1 1 240px" }}>
-        <div>{props.title}</div>
+        <div style={{ display: "flex", "align-items": "center", gap: "6px", "font-weight": 500 }}>
+          <span>{props.title}</span>
+          {props.tip && props.ui ? <InfoTip ui={props.ui} text={props.tip} /> : null}
+        </div>
         {props.description ? (
-          <div style={{ "font-size": "12px", opacity: 0.75 }}>{props.description}</div>
+          <div style={{ "font-size": "12px", opacity: 0.72, "line-height": "1.4", "margin-top": "2px" }}>
+            {props.description}
+          </div>
         ) : null}
       </div>
       {props.children !== undefined ? (
@@ -293,13 +498,22 @@ function SettingsSwitchRow(props: {
   id?: string;
   title: string;
   description: string;
+  tip?: string;
   label?: string;
+  divided?: boolean;
   checked: boolean;
   disabled: boolean;
   onChange: (checked: boolean) => void;
 }) {
   return (
-    <SettingRow id={props.id} title={props.title} description={props.description}>
+    <SettingRow
+      ui={props.ui}
+      id={props.id}
+      title={props.title}
+      description={props.description}
+      tip={props.tip}
+      divided={props.divided}
+    >
       <props.ui.Switch
         label={props.label ?? props.title}
         hideLabel
@@ -311,13 +525,48 @@ function SettingsSwitchRow(props: {
   );
 }
 
+function AdvancedDrawer(props: {
+  ui: GuiPluginContext["ui"];
+  label: string;
+  open: boolean;
+  onToggle: () => void;
+  badge?: JSX.Element;
+  children: JSX.Element;
+}) {
+  return (
+    <div style={{ "padding-top": "10px", "border-top": "1px solid var(--border-weak-base)" }}>
+      <div style={{ display: "flex", "align-items": "center", gap: "8px", "flex-wrap": "wrap" }}>
+        <props.ui.Button
+          variant="ghost"
+          size="small"
+          icon={props.open ? "chevron-down" : "chevron-right"}
+          onClick={props.onToggle}
+        >
+          {props.label}
+        </props.ui.Button>
+        {props.badge ?? null}
+      </div>
+
+      {props.open ? (
+        <div style={{ display: "flex", "flex-direction": "column", gap: "10px", "margin-top": "10px" }}>
+          {props.children}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function PolicyListEditorView(props: {
   ui: GuiPluginContext["ui"];
   monoFont: string;
   title: string;
   description: string;
+  tip?: string;
+  inputLabel?: string;
   placeholder: string;
   emptyText: string;
+  divided?: boolean;
+  splitPattern?: RegExp;
   busy: () => boolean;
   items: () => string[];
   onSave: (next: string[]) => boolean | Promise<boolean>;
@@ -325,20 +574,39 @@ function PolicyListEditorView(props: {
   const [draft, setDraft] = createSignal("");
   const addItem = async () => {
     if (props.busy()) return;
-    const val = draft().trim();
-    if (!val) return;
+    const raw = draft().trim();
+    if (!raw) return;
+    const entries = raw
+      .split(props.splitPattern ?? /[,\n]+/)
+      .map((item) => item.trim())
+      .filter(Boolean);
+    if (entries.length === 0) return;
     const current = props.items();
-    if (current.includes(val)) {
+    const merged = [...current];
+    let added = false;
+    for (const val of entries) {
+      if (!merged.includes(val)) {
+        merged.push(val);
+        added = true;
+      }
+    }
+    if (!added) {
       setDraft("");
       return;
     }
-    const saved = await props.onSave([...current, val]);
+    const saved = await props.onSave(merged);
     if (saved !== false) {
       setDraft("");
     }
   };
   return (
-    <SettingRow title={props.title} description={props.description}>
+    <SettingRow
+      ui={props.ui}
+      title={props.title}
+      description={props.description}
+      tip={props.tip}
+      divided={props.divided}
+    >
       <div
         style={{
           display: "flex",
@@ -393,6 +661,7 @@ function PolicyListEditorView(props: {
                   <props.ui.Button
                     variant="ghost"
                     size="small"
+                    aria-label={`Remove ${item}`}
                     disabled={props.busy()}
                     onClick={() =>
                       void props.onSave(props.items().filter((entry) => entry !== item))
@@ -416,7 +685,7 @@ function PolicyListEditorView(props: {
         >
           <div style={{ flex: "1", "min-width": "0" }}>
             <props.ui.TextInput
-              label={`Add ${props.title}`}
+              label={props.inputLabel ?? `Add ${props.title}`}
               placeholder={props.placeholder}
               value={draft()}
               disabled={props.busy()}
@@ -426,6 +695,7 @@ function PolicyListEditorView(props: {
           </div>
           <props.ui.Button
             variant="neutral"
+            size="small"
             disabled={props.busy()}
             onClick={() => void addItem()}
           >
@@ -494,6 +764,7 @@ function ActivityLogViewerView(props: {
             <props.ui.Button
               variant="neutral"
               size="small"
+              icon="refresh"
               disabled={props.busy()}
               onClick={props.onRefresh}
             >
@@ -513,7 +784,7 @@ function ActivityLogViewerView(props: {
       <div style={{ width: "100%", "max-width": "420px" }}>
         <props.ui.TextInput
           label="Filter sandbox log"
-          placeholder="Filter by keyword..."
+          placeholder="Search activity log..."
           value={keyword()}
           onInput={setKeyword}
         />
@@ -559,7 +830,7 @@ function ActivityLogViewerView(props: {
         }}
       >
         {filteredLog().length === 0 ? (
-          <div style={{ opacity: "0.65" }}>
+          <div style={{ opacity: "0.65", padding: "4px 0" }}>
             No matching sandbox log entries.
           </div>
         ) : (
@@ -570,7 +841,7 @@ function ActivityLogViewerView(props: {
               return (
                 <div
                   style={{
-                    padding: "4px 8px",
+                    padding: "5px 8px",
                     "border-radius": "6px",
                     background: outStyle.bg,
                     border: `1px solid ${outStyle.border}`,
@@ -652,9 +923,43 @@ function parseSettingsSnapshot(rawSettings: Record<string, unknown>) {
   };
 }
 
+function parseCompanions(value: unknown): SandboxStatusPayload["companions"] {
+  if (!Array.isArray(value)) return [];
+  return value.filter(isRecord).map((comp) => ({
+    id: comp.id as CompanionPluginId,
+    packageName: typeof comp.packageName === "string" ? comp.packageName : "",
+    title: typeof comp.title === "string" ? comp.title : "",
+    summary: typeof comp.summary === "string" ? comp.summary : "",
+    recommendation: typeof comp.recommendation === "string" ? comp.recommendation : "",
+    repoUrl: typeof comp.repoUrl === "string" ? comp.repoUrl : "",
+    npmUrl: typeof comp.npmUrl === "string" ? comp.npmUrl : "",
+    installed: comp.installed === true,
+    active: comp.active === true,
+    pendingRestart: comp.pendingRestart === true,
+    ...(typeof comp.failedError === "string" ? { failedError: comp.failedError } : {}),
+    ...(typeof comp.installedVersion === "string" ? { installedVersion: comp.installedVersion } : {}),
+    ...(typeof comp.latestVersion === "string" ? { latestVersion: comp.latestVersion } : {}),
+    ...(typeof comp.updateAvailable === "boolean" ? { updateAvailable: comp.updateAvailable } : {}),
+  }));
+}
+
+function parseSelfUpdate(value: unknown): PluginUpdateInfo | undefined {
+  if (!isRecord(value) || typeof value.id !== "string") return undefined;
+  return {
+    id: value.id as TriadPluginId,
+    packageName: typeof value.packageName === "string" ? value.packageName : "",
+    title: typeof value.title === "string" ? value.title : "",
+    updateAvailable: value.updateAvailable === true,
+    ...(typeof value.installedVersion === "string" ? { installedVersion: value.installedVersion } : {}),
+    ...(typeof value.latestVersion === "string" ? { latestVersion: value.latestVersion } : {}),
+    ...(typeof value.checkedAt === "number" ? { checkedAt: value.checkedAt } : {}),
+  };
+}
+
 function parseStatusResponse(raw: Record<string, unknown>): SandboxStatusPayload {
   const rawSettings = isRecord(raw.settings) ? raw.settings : {};
   const rawGlobal = isRecord(raw.globalSettings) ? raw.globalSettings : rawSettings;
+  const selfUpdate = parseSelfUpdate(raw.selfUpdate);
 
   return {
     enabled: raw.enabled === true,
@@ -672,6 +977,8 @@ function parseStatusResponse(raw: Record<string, unknown>): SandboxStatusPayload
     logExists: raw.logExists === true,
     settings: parseSettingsSnapshot(rawSettings),
     globalSettings: parseSettingsSnapshot(rawGlobal),
+    companions: parseCompanions(raw.companions),
+    ...(selfUpdate ? { selfUpdate } : {}),
   };
 }
 
@@ -692,16 +999,16 @@ function formatAuditLines(entries: AuditEntry[]): string {
 }
 
 const LOCK_CLOSED_SVG =
-  '<svg id="opencode-sandbox-lock-closed" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">' +
-  '<rect x="3" y="7.5" width="10" height="6.5" rx="1.5" stroke="#3f8f5b" stroke-width="1.5"/>' +
-  '<path d="M5.25 7.5V5.25a2.75 2.75 0 0 1 5.5 0V7.5" stroke="#3f8f5b" stroke-width="1.5" stroke-linecap="round"/>' +
-  "</svg>";
+  `<svg id="opencode-sandbox-lock-closed" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">` +
+  `<rect x="3" y="7.5" width="10" height="6.5" rx="1.5" stroke="${PALETTE.safe.color}" stroke-width="1.5"/>` +
+  `<path d="M5.25 7.5V5.25a2.75 2.75 0 0 1 5.5 0V7.5" stroke="${PALETTE.safe.color}" stroke-width="1.5" stroke-linecap="round"/>` +
+  `</svg>`;
 
 const LOCK_OPEN_SVG =
-  '<svg id="opencode-sandbox-lock-open" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">' +
-  '<rect x="3" y="7.5" width="10" height="6.5" rx="1.5" stroke="#b94a48" stroke-width="1.5"/>' +
-  '<path d="M5.25 7.5V5.25a2.75 2.75 0 0 1 5.3-1" stroke="#b94a48" stroke-width="1.5" stroke-linecap="round"/>' +
-  "</svg>";
+  `<svg id="opencode-sandbox-lock-open" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">` +
+  `<rect x="3" y="7.5" width="10" height="6.5" rx="1.5" stroke="${PALETTE.danger.color}" stroke-width="1.5"/>` +
+  `<path d="M5.25 7.5V5.25a2.75 2.75 0 0 1 5.3-1" stroke="${PALETTE.danger.color}" stroke-width="1.5" stroke-linecap="round"/>` +
+  `</svg>`;
 
 const TITLEBAR_PILL_CSS = `
 button:has(#opencode-sandbox-lock-closed),
@@ -752,6 +1059,9 @@ export default Plugin.define({
   setup(ctx) {
     const [status, setStatus] = createSignal<SandboxStatusPayload>(DEFAULT_STATUS);
     const [busy, setBusy] = createSignal(false);
+    const [networkAdvancedOpen, setNetworkAdvancedOpen] = createSignal(false);
+    const [advancedConfigOpen, setAdvancedConfigOpen] = createSignal(false);
+    const [logsExpanded, setLogsExpanded] = createSignal(false);
     const activeSettings = () => status().globalSettings;
 
     const preStyle = {
@@ -869,6 +1179,25 @@ export default Plugin.define({
     const missingCompanions = () => companions().filter((c) => !c.installed);
     const outdatedPlugins = () => getOutdatedPlugins(status());
 
+    const heroBadge = (): { label: string; tone: BadgeTone } => {
+      const s = status();
+      if (!s.enabled) return { label: "Disabled", tone: "danger" };
+      if (s.readOnly) return { label: "Read-only", tone: "caution" };
+      return { label: "Protected", tone: "safe" };
+    };
+
+    const advancedNetworkCount = () => {
+      const s = activeSettings();
+      let count = 0;
+      if (s.allowedPorts.length > 0) count++;
+      if (s.allowLocalBinding) count++;
+      if (s.allowAllUnixSockets) count++;
+      if (s.allowUnixSockets.length > 0) count++;
+      if (!s.sshProxy) count++;
+      if (s.allowSSHAgentSocket) count++;
+      return count;
+    };
+
     const installCompanion = (id: CompanionPluginId | "all", label: string) =>
       runAction(label, async () => {
         await ctx.client.rpc(SandboxRpc).installCompanion({ id }, rpcOptions());
@@ -898,8 +1227,12 @@ export default Plugin.define({
     const PolicyListEditor = (props: {
       title: string;
       description: string;
+      tip?: string;
+      inputLabel?: string;
       placeholder: string;
       emptyText: string;
+      divided?: boolean;
+      splitPattern?: RegExp;
       items: () => string[];
       onSave: (next: string[]) => boolean | Promise<boolean>;
     }) => (
@@ -909,8 +1242,12 @@ export default Plugin.define({
         busy={busy}
         title={props.title}
         description={props.description}
+        tip={props.tip}
+        inputLabel={props.inputLabel}
         placeholder={props.placeholder}
         emptyText={props.emptyText}
+        divided={props.divided}
+        splitPattern={props.splitPattern}
         items={props.items}
         onSave={props.onSave}
       />
@@ -1141,510 +1478,725 @@ export default Plugin.define({
       };
     });
 
-    const [logsExpanded, setLogsExpanded] = createSignal(false);
-
     ctx.add(SettingsPage, {
       id: ctx.id,
       title: "Sandbox",
       icon: "lock",
       entries: [
-        { id: "enabled", title: "Enable sandbox", description: "Protect files and network access" },
-        { id: "user-shell", title: "Sandbox user shell", description: "Apply sandbox rules to user shell commands" },
-        { id: "persist", title: "Persist approvals to", description: "Where Allow always writes new rules" },
+        { id: "enabled", title: "Enable sandbox", description: "Protect files, terminal commands, and internet access" },
+        { id: "user-shell", title: "Protect your terminal commands", description: "Apply sandbox rules to user shell commands" },
+        { id: "persist", title: "Remember Allow always choices", description: "Where Allow always writes new rules" },
+        { id: "network-policies", title: "Internet access", description: "Control allowed and blocked websites" },
+        { id: "filesystem-policies", title: "File access", description: "Control readable, writable, and protected folders" },
         { id: "show-bubble", title: "Show prompt bubble", description: "Show the Sandbox bubble above the prompt input" },
         { id: "show-header-button", title: "Show header toggle button", description: "Show the Sandbox toggle button in the window header" },
       ],
-      render: () => (
-        <div style={{ display: "flex", "flex-direction": "column", gap: "16px", padding: "12px 0" }}>
-          {/* Runtime */}
-          <SettingsCard>
-            <div>
-              <div style={{ "font-weight": 600, "font-size": "14px" }}>Sandbox</div>
-              <div style={{ "font-size": "12px", opacity: 0.75 }}>
-                OS-level sandboxing and native permission controls for OpenCode.
+      render: () => {
+        const refreshBtn = (
+          <ctx.ui.Button
+            variant="neutral"
+            size="small"
+            icon="refresh"
+            disabled={busy()}
+            onClick={() => void refreshStatus(true)}
+          >
+            Refresh
+          </ctx.ui.Button>
+        );
+        return (
+          <div style={{ display: "flex", "flex-direction": "column", gap: "14px", padding: "12px 0" }}>
+            {/* 1. Status Hero */}
+            <SettingsCard>
+              <CardHeader
+                ui={ctx.ui}
+                icon="lock"
+                title="Sandbox"
+                badge={{ ...heroBadge(), dot: true }}
+                description="Protects your files, terminal commands, and internet access from unintended AI actions."
+                actions={
+                  <>
+                    <ctx.ui.Button
+                      variant="neutral"
+                      size="small"
+                      icon="info"
+                      onClick={() => openStatusDialog("overview")}
+                    >
+                      View rules
+                    </ctx.ui.Button>
+                    {ctx.ui.Tooltip ? (
+                      <ctx.ui.Tooltip value="Refresh sandbox status">{refreshBtn}</ctx.ui.Tooltip>
+                    ) : (
+                      refreshBtn
+                    )}
+                  </>
+                }
+              />
+
+              <div style={{ display: "flex", gap: "8px", "flex-wrap": "wrap" }}>
+                <StatPill
+                  label="Protection mode"
+                  value={pillDetail(status())}
+                  tone={heroBadge().tone}
+                />
+                <StatPill
+                  label="Internet sandbox"
+                  value={
+                    !activeSettings().enabled
+                      ? "Off"
+                      : activeSettings().networkDisabled
+                        ? "Unrestricted"
+                        : "Protected"
+                  }
+                  tone={
+                    !activeSettings().enabled || activeSettings().networkDisabled
+                      ? "danger"
+                      : "safe"
+                  }
+                />
+                <StatPill
+                  label="Temporary approvals"
+                  value={
+                    status().sessionGrantCount > 0
+                      ? `${status().sessionGrantCount} active`
+                      : "None"
+                  }
+                  tone={status().sessionGrantCount > 0 ? "caution" : "neutral"}
+                  action={
+                    status().sessionGrantCount > 0 ? (
+                      <ctx.ui.Button
+                        variant="ghost"
+                        size="small"
+                        disabled={busy()}
+                        onClick={() => void resetSessionGrants()}
+                      >
+                        Clear
+                      </ctx.ui.Button>
+                    ) : undefined
+                  }
+                />
               </div>
-            </div>
-            <SettingsSwitchRow
-              ui={ctx.ui}
-              id="enabled"
-              title="Enable sandbox"
-              description="Enforce filesystem and network policies for tools and shell commands."
-              checked={activeSettings().enabled}
-              disabled={busy()}
-              onChange={(checked) => void updateSettings({ enabled: checked })}
-            />
-            {status().enabled ? (
+
               <SettingsSwitchRow
                 ui={ctx.ui}
-                title="Read-only mode (session)"
-                description="Temporarily block all writes without editing sandbox.json."
-                label="Read-only mode"
-                checked={status().readOnly}
+                id="enabled"
+                title="Enable sandbox"
+                description="Limit which folders, terminal commands, and websites OpenCode can access."
+                checked={activeSettings().enabled}
                 disabled={busy()}
-                onChange={() => void toggleReadOnly()}
+                divided
+                onChange={(checked) => void updateSettings({ enabled: checked })}
               />
-            ) : null}
-            {activeSettings().enabled ? (
-              <>
+
+              {status().enabled ? (
                 <SettingsSwitchRow
                   ui={ctx.ui}
-                  id="user-shell"
-                  title="Sandbox user shell"
-                  description="Apply sandbox rules to interactive user shell commands as well as AI shell calls."
-                  checked={activeSettings().sandboxUserShell}
+                  title="Read-only mode (this session)"
+                  description="Temporarily block all file edits without changing your saved settings."
+                  label="Read-only mode"
+                  checked={status().readOnly}
                   disabled={busy()}
-                  onChange={(checked) => void updateSettings({ sandboxUserShell: checked })}
+                  divided
+                  onChange={() => void toggleReadOnly()}
                 />
-                <SettingRow
-                  id="persist"
-                  title="Persist Allow always to"
-                  description="Target configuration layer updated when you choose Allow always."
-                >
-                  <ctx.ui.Select
-                    label="Persist Allow always to"
-                    options={[
-                      { value: "session", label: "Session only" },
-                      { value: "global", label: "Global (~/.config/opencode/sandbox.json)" },
-                    ]}
-                    value={activeSettings().persistAlwaysTo}
+              ) : null}
+
+              {activeSettings().enabled ? (
+                <>
+                  <SettingsSwitchRow
+                    ui={ctx.ui}
+                    id="user-shell"
+                    title="Also protect your terminal commands"
+                    description="Apply the same safety rules when you run interactive shell commands inside OpenCode."
+                    label="Sandbox user shell"
+                    checked={activeSettings().sandboxUserShell}
                     disabled={busy()}
-                    onChange={(value: string) => {
-                      if (value === "global" || value === "session") {
-                        void updateSettings({ persistAlwaysTo: value });
-                      }
-                    }}
+                    divided
+                    onChange={(checked) => void updateSettings({ sandboxUserShell: checked })}
                   />
-                </SettingRow>
+                  <SettingRow
+                    ui={ctx.ui}
+                    id="persist"
+                    title='Remember "Allow always" choices'
+                    description='Choose whether clicking "Allow always" on a permission prompt lasts only for this session or is saved permanently.'
+                    tip="Global rules are saved to ~/.config/opencode/sandbox.json and apply across future sessions."
+                    divided
+                  >
+                    <ctx.ui.Select
+                      label="Persist Allow always to"
+                      options={[
+                        { value: "session", label: "This session only" },
+                        { value: "global", label: "Permanently (~/.config/opencode/sandbox.json)" },
+                      ]}
+                      value={activeSettings().persistAlwaysTo}
+                      disabled={busy()}
+                      onChange={(value: string) => {
+                        if (value === "global" || value === "session") {
+                          void updateSettings({ persistAlwaysTo: value });
+                        }
+                      }}
+                    />
+                  </SettingRow>
+                </>
+              ) : null}
+            </SettingsCard>
+
+            {activeSettings().enabled ? (
+              <>
+                {/* 2. Internet Access */}
+                <SettingsCard id="network-policies">
+                  <CardHeader
+                    ui={ctx.ui}
+                    icon="globe"
+                    title="Internet Access"
+                    badge={
+                      activeSettings().networkDisabled
+                        ? { label: "Unrestricted", tone: "danger", dot: true }
+                        : { label: "Protected", tone: "safe", dot: true }
+                    }
+                    description="Control which websites and network services OpenCode and shell commands can reach."
+                  />
+
+                  <SettingsSwitchRow
+                    ui={ctx.ui}
+                    title="Enable network sandbox"
+                    description="Ask before connecting to unlisted websites. Turn off to allow unrestricted internet access."
+                    checked={!activeSettings().networkDisabled}
+                    disabled={busy()}
+                    divided
+                    onChange={(checked) => void updateSettings({ networkDisabled: !checked })}
+                  />
+
+                  <PolicyListEditor
+                    title="Allowed websites"
+                    inputLabel="Add Allowed domains"
+                    description="Websites allowed without prompting (supports wildcards like *.npmjs.org)."
+                    tip="Enter a domain name like api.github.com and press Enter. You can also paste comma-separated domains."
+                    placeholder="e.g. api.github.com or *.npmjs.org"
+                    emptyText="No allowed websites configured (will ask first)"
+                    divided
+                    items={() => activeSettings().allowedDomains}
+                    onSave={(allowedDomains) => updateSettings({ allowedDomains })}
+                  />
+
+                  <PolicyListEditor
+                    title="Blocked websites"
+                    inputLabel="Add Denied domains"
+                    description="Websites that are always blocked without prompting."
+                    placeholder="e.g. evil.example"
+                    emptyText="No blocked websites configured"
+                    divided
+                    items={() => activeSettings().deniedDomains}
+                    onSave={(deniedDomains) => updateSettings({ deniedDomains })}
+                  />
+
+                  {/* Advanced Network Options */}
+                  <AdvancedDrawer
+                    ui={ctx.ui}
+                    label="Advanced network options (ports, local servers & SSH)"
+                    open={networkAdvancedOpen()}
+                    onToggle={() => setNetworkAdvancedOpen((prev) => !prev)}
+                    badge={
+                      advancedNetworkCount() > 0 ? (
+                        <StatusBadge tone="caution" label={`${advancedNetworkCount()} customized`} />
+                      ) : undefined
+                    }
+                  >
+                    <>
+                      <PolicyListEditor
+                          title="Allowed ports"
+                          inputLabel="Add Allowed ports"
+                          description="Limit outbound connections to specific TCP ports (1–65535). Leave empty to allow any port."
+                          tip="For example, add 443 to allow HTTPS only, or 3000 for a local dev service."
+                          placeholder="e.g. 443 or 3000"
+                          emptyText="All ports allowed"
+                          items={() => activeSettings().allowedPorts.map(String)}
+                          onSave={(entries) => {
+                            const parsed = parseAllowedPorts(entries);
+                            if (!parsed) {
+                              ctx.toast.show({
+                                title: "Sandbox",
+                                description: `Invalid port in "${entries.join(", ")}" (must be integers from 1 to 65535)`,
+                                variant: "error",
+                                icon: "circle-exclamation",
+                              });
+                              return false;
+                            }
+                            return updateSettings({ allowedPorts: parsed });
+                          }}
+                        />
+                        <SettingsSwitchRow
+                          ui={ctx.ui}
+                          title="Allow local network ports"
+                          label="Allow local port binding"
+                          description="Let sandboxed apps listen on localhost ports (e.g. starting a local web server)."
+                          checked={activeSettings().allowLocalBinding}
+                          disabled={busy()}
+                          divided
+                          onChange={(checked) => void updateSettings({ allowLocalBinding: checked })}
+                        />
+                        <SettingsSwitchRow
+                          ui={ctx.ui}
+                          title="Allow all local sockets (Unix)"
+                          label="Allow all Unix sockets"
+                          description="Allow access to any local Unix background socket on your machine."
+                          tip="Prefer adding individual socket paths below unless a tool requires broad socket access."
+                          checked={activeSettings().allowAllUnixSockets}
+                          disabled={busy()}
+                          divided
+                          onChange={(checked) => void updateSettings({ allowAllUnixSockets: checked })}
+                        />
+                        <PolicyListEditor
+                          title="Allowed local sockets"
+                          inputLabel="Add Allowed Unix sockets"
+                          description="Specific Unix socket paths permitted inside the sandbox."
+                          placeholder="e.g. /var/run/docker.sock"
+                          emptyText="No specific sockets configured"
+                          divided
+                          splitPattern={/\n+/}
+                          items={() => activeSettings().allowUnixSockets}
+                          onSave={(allowUnixSockets) => updateSettings({ allowUnixSockets })}
+                        />
+                        <SettingsSwitchRow
+                          ui={ctx.ui}
+                          title="Route SSH through sandbox"
+                          label="SSH proxy"
+                          description="Keep Git and SSH connections inside the sandbox network proxy."
+                          tip="Proxies outbound SSH traffic through the sandbox SOCKS5 proxy so domain rules still apply."
+                          checked={activeSettings().sshProxy}
+                          disabled={busy()}
+                          divided
+                          onChange={(checked) => void updateSettings({ sshProxy: checked })}
+                        />
+                        <SettingsSwitchRow
+                          ui={ctx.ui}
+                          title="Allow SSH agent forwarding"
+                          label="Allow SSH agent socket"
+                          description="Let Git use your SSH keys without exposing the private key files themselves."
+                          tip="Forwards SSH_AUTH_SOCK into the sandbox."
+                          checked={activeSettings().allowSSHAgentSocket}
+                          disabled={busy()}
+                          divided
+                          onChange={(checked) => void updateSettings({ allowSSHAgentSocket: checked })}
+                        />
+                    </>
+                  </AdvancedDrawer>
+                </SettingsCard>
+
+                {/* 3. File Access */}
+                <SettingsCard id="filesystem-policies">
+                  <CardHeader
+                    ui={ctx.ui}
+                    icon="folder"
+                    title="File Access"
+                    badge={
+                      status().readOnly
+                        ? { label: "Read-only", tone: "caution", dot: true }
+                        : activeSettings().filesystemDisabled
+                          ? { label: "Unrestricted", tone: "danger", dot: true }
+                          : { label: "Protected", tone: "safe", dot: true }
+                    }
+                    description="Control which folders and files OpenCode and terminal commands can read or change."
+                  />
+
+                  <SettingsSwitchRow
+                    ui={ctx.ui}
+                    title="Enable filesystem sandbox"
+                    description="Enforce folder and file limits in shell commands. Turn off for unrestricted file access."
+                    checked={!activeSettings().filesystemDisabled}
+                    disabled={busy()}
+                    divided
+                    onChange={(checked) => void updateSettings({ filesystemDisabled: !checked })}
+                  />
+
+                  <PolicyListEditor
+                    title="Folders allowed to read"
+                    inputLabel="Add Allowed read paths"
+                    description="Extra folders and patterns readable without asking."
+                    placeholder="e.g. ~/.config or /opt/data"
+                    emptyText="No extra readable folders configured"
+                    divided
+                    splitPattern={/\n+/}
+                    items={() => activeSettings().allowRead}
+                    onSave={(allowRead) => updateSettings({ allowRead })}
+                  />
+
+                  <PolicyListEditor
+                    title="Protected folders (never read)"
+                    inputLabel="Add Denied read paths"
+                    description="Private folders kept hidden unless overridden by a more specific allowed folder."
+                    placeholder="e.g. ~/.ssh or ~/.aws"
+                    emptyText="No hidden folders configured"
+                    divided
+                    splitPattern={/\n+/}
+                    items={() => activeSettings().denyRead}
+                    onSave={(denyRead) => updateSettings({ denyRead })}
+                  />
+
+                  <PolicyListEditor
+                    title="Folders allowed to edit"
+                    inputLabel="Add Allowed write paths"
+                    description="Folders writable without asking (also grants read access)."
+                    placeholder="e.g. . or /tmp"
+                    emptyText="No writable folders configured"
+                    divided
+                    splitPattern={/\n+/}
+                    items={() => activeSettings().allowWrite}
+                    onSave={(allowWrite) => updateSettings({ allowWrite })}
+                  />
+
+                  <PolicyListEditor
+                    title="Protected files (never edit)"
+                    inputLabel="Add Denied write paths"
+                    description="Sensitive files that can never be changed (always takes priority over allowed folders)."
+                    placeholder="e.g. .env or *.pem"
+                    emptyText="No protected file patterns configured"
+                    divided
+                    splitPattern={/\n+/}
+                    items={() => activeSettings().denyWrite}
+                    onSave={(denyWrite) => updateSettings({ denyWrite })}
+                  />
+
+                  <SettingsSwitchRow
+                    ui={ctx.ui}
+                    title="Protect project config & dotfiles"
+                    label="Deny mandatory CWD dotfiles"
+                    description="Block edits to sensitive project dotfiles like .gitconfig, .bashrc, and .mcp.json."
+                    tip="Prevents code or tools from silently altering startup scripts or tool configs in your workspace root."
+                    checked={activeSettings().denyMandatoryCwdFiles}
+                    disabled={busy()}
+                    divided
+                    onChange={(checked) => void updateSettings({ denyMandatoryCwdFiles: checked })}
+                  />
+                </SettingsCard>
               </>
             ) : null}
-            <SettingsSwitchRow
-              ui={ctx.ui}
-              id="show-bubble"
-              title="Show prompt bubble"
-              description="Show the Sandbox bubble above the prompt input to quickly toggle sandboxing and view status."
-              checked={activeSettings().showBubble}
-              disabled={busy()}
-              onChange={(checked) => void updateSettings({ showBubble: checked })}
-            />
-            <SettingsSwitchRow
-              ui={ctx.ui}
-              id="show-header-button"
-              title="Show header toggle button"
-              description="Show the Sandbox toggle button in the window header to enable or disable sandboxing."
-              checked={activeSettings().showHeaderButton}
-              disabled={busy()}
-              onChange={(checked) => void updateSettings({ showHeaderButton: checked })}
-            />
-          </SettingsCard>
 
-          {/* Companion Sandboxes */}
-          {companions().length > 0 ? (
-            <SettingsCard
-              border={
-                missingCompanions().length > 0
-                  ? `1px solid rgba(${STATUS_COLORS.caution.rgb}, 0.45)`
-                  : undefined
-              }
-              background={
-                missingCompanions().length > 0
-                  ? `rgba(${STATUS_COLORS.caution.rgb}, 0.06)`
-                  : undefined
-              }
-            >
-              <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "12px", "flex-wrap": "wrap" }}>
-                <div>
-                  <div style={{ "font-weight": 600, "font-size": "14px" }}>
-                    Companion Sandbox Plugins
-                  </div>
-                  <div style={{ "font-size": "12px", opacity: 0.85, "margin-top": "2px" }}>
-                    {missingCompanions().length > 0 ? (
-                      <>
-                        <strong>Strongly recommended:</strong>{" "}
-                        opencode-sandbox isolates built-in file, shell, and webfetch tools, but it does not sandbox MCP server processes or block websearch, redirect, and LLM secret leaks. Install these companion plugins for full control over what the agent and its tools can and cannot do.
-                      </>
-                    ) : (
-                      "Both companion plugins are installed alongside opencode-sandbox."
-                    )}
-                  </div>
-                </div>
-                <div style={{ display: "flex", gap: "6px", "align-items": "center", "flex-wrap": "wrap" }}>
+            {/* 4. Activity Log */}
+            {status().logExists ? (
+              <SettingsCard>
+                <div
+                  style={{
+                    display: "flex",
+                    "justify-content": "space-between",
+                    "align-items": "center",
+                    gap: "12px",
+                    "flex-wrap": "wrap",
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setLogsExpanded((v) => !v)}
+                    style={{
+                      display: "flex",
+                      "align-items": "center",
+                      gap: "8px",
+                      background: "transparent",
+                      border: "none",
+                      padding: 0,
+                      color: "inherit",
+                      cursor: "pointer",
+                      "text-align": "left",
+                    }}
+                  >
+                    <span style={{ "font-size": "12px", opacity: 0.7 }}>{logsExpanded() ? "▾" : "▸"}</span>
+                    {ctx.ui.Icon ? (
+                      <span style={{ display: "inline-flex", opacity: 0.85 }}>
+                        <ctx.ui.Icon name="console" size="normal" />
+                      </span>
+                    ) : null}
+                    <span style={{ "font-weight": 600, "font-size": "14px" }}>Activity Log</span>
+                    <StatusBadge tone="neutral" label={`${status().auditLog.length} events`} />
+                  </button>
                   <ctx.ui.Button
                     variant="neutral"
                     size="small"
-                    disabled={busy()}
-                    onClick={() => void checkPluginUpdates()}
+                    icon={logsExpanded() ? "chevron-down" : "chevron-right"}
+                    onClick={() => setLogsExpanded((v) => !v)}
                   >
-                    Check Updates
+                    {logsExpanded() ? "Hide log" : "View log"}
                   </ctx.ui.Button>
-                  {status().selfUpdate?.updateAvailable ? (
-                    <ctx.ui.Button
-                      variant="contrast"
-                      size="small"
-                      disabled={busy()}
-                      onClick={() =>
-                        void updateSecurityPlugin("opencode-sandbox", "update opencode-sandbox")
-                      }
-                    >
-                      Update Sandbox (v{status().selfUpdate?.latestVersion})
-                    </ctx.ui.Button>
-                  ) : null}
-                  {outdatedPlugins().length > 1 ? (
-                    <ctx.ui.Button
-                      variant="contrast"
-                      size="small"
-                      disabled={busy()}
-                      onClick={() => void updateSecurityPlugin("all", "update all security plugins")}
-                    >
-                      Update All
-                    </ctx.ui.Button>
-                  ) : null}
-                  {missingCompanions().length > 1 ? (
-                    <ctx.ui.Button
-                      variant="contrast"
-                      size="small"
-                      disabled={busy()}
-                      onClick={() => void installCompanion("all", "install companion plugins")}
-                    >
-                      Install Both
-                    </ctx.ui.Button>
-                  ) : null}
                 </div>
-              </div>
-              <div style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
-                <For each={companions()}>
-                  {(comp) => {
-                    const badge = comp.failedError
-                      ? { label: "Failed", tone: STATUS_COLORS.open }
-                      : comp.pendingRestart
-                        ? { label: "Restart OpenCode", tone: STATUS_COLORS.caution }
-                        : comp.installed
-                          ? { label: "Installed", tone: STATUS_COLORS.safe }
-                          : { label: "Not installed", tone: STATUS_COLORS.caution };
-                    return (
-                      <div
-                        style={{
-                          display: "flex",
-                          "justify-content": "space-between",
-                          "align-items": "center",
-                          gap: "12px",
-                          padding: "10px",
-                          "border-radius": "8px",
-                          border: "1px solid var(--border-weak-base)",
-                          background: "var(--surface-base)",
-                          "flex-wrap": "wrap",
-                        }}
-                      >
-                        <div style={{ flex: "1 1 260px" }}>
-                          <div style={{ display: "flex", "align-items": "center", gap: "8px", "flex-wrap": "wrap" }}>
-                            <strong style={{ "font-size": "13px" }}>{comp.title}</strong>
-                            <span
-                              style={{
-                                "font-size": "11px",
-                                padding: "2px 7px",
-                                "border-radius": "999px",
-                                color: badge.tone.color,
-                                background: `rgba(${badge.tone.rgb}, 0.14)`,
-                                border: `1px solid rgba(${badge.tone.rgb}, 0.35)`,
-                                "font-weight": 600,
-                              }}
-                            >
-                              {badge.label}
-                            </span>
-                          </div>
-                          <div style={{ "font-size": "12px", opacity: 0.8, "margin-top": "3px" }}>
-                            {comp.installed ? comp.summary : comp.recommendation}
-                          </div>
-                          {comp.failedError ? (
-                            <div style={{ "font-size": "11px", color: STATUS_COLORS.open.color, "margin-top": "3px" }}>
-                              {comp.failedError}
-                            </div>
-                          ) : null}
-                        </div>
-                        <div style={{ display: "flex", gap: "6px", "align-items": "center" }}>
-                          {comp.updateAvailable && comp.latestVersion ? (
-                            <ctx.ui.Button
-                              variant="contrast"
-                              size="small"
-                              disabled={busy()}
-                              onClick={() =>
-                                void updateSecurityPlugin(comp.id, `update ${comp.title}`)
-                              }
-                            >
-                              Update to v{comp.latestVersion}
-                            </ctx.ui.Button>
-                          ) : null}
-                          <ctx.ui.Button
-                            variant="neutral"
-                            size="small"
-                            icon="github"
-                            onClick={() => void ctx.system.openExternal(comp.repoUrl)}
-                          >
-                            GitHub
-                          </ctx.ui.Button>
-                          <ctx.ui.Button
-                            variant="neutral"
-                            size="small"
-                            icon="cube"
-                            onClick={() => void ctx.system.openExternal(comp.npmUrl)}
-                          >
-                            npm
-                          </ctx.ui.Button>
-                          {!comp.installed ? (
-                            <ctx.ui.Button
-                              variant="contrast"
-                              size="small"
-                              disabled={busy()}
-                              onClick={() => void installCompanion(comp.id, `install ${comp.title}`)}
-                            >
-                              Install {comp.title}
-                            </ctx.ui.Button>
-                          ) : null}
-                        </div>
-                      </div>
-                    );
-                  }}
-                </For>
-              </div>
-            </SettingsCard>
-          ) : null}
-
-          {activeSettings().enabled ? (
-            <>
-              {/* Network Policies */}
-              <SettingsCard>
-                <div style={{ "font-weight": 600, "font-size": "14px" }}>Network Policies</div>
-                <SettingsSwitchRow
-                  ui={ctx.ui}
-                  title="Enable network sandbox"
-                  description="Enforce network domain and socket rules (turn off for unrestricted network access)."
-                  checked={!activeSettings().networkDisabled}
-                  disabled={busy()}
-                  onChange={(checked) => void updateSettings({ networkDisabled: !checked })}
-                />
-                <PolicyListEditor
-                  title="Allowed domains"
-                  description="Hostnames and wildcards permitted without prompting."
-                  placeholder="e.g. api.github.com or *.npmjs.org"
-                  emptyText="No allowed domains configured"
-                  items={() => activeSettings().allowedDomains}
-                  onSave={(allowedDomains) => updateSettings({ allowedDomains })}
-                />
-                <PolicyListEditor
-                  title="Denied domains"
-                  description="Hostnames always blocked without prompting."
-                  placeholder="e.g. evil.example"
-                  emptyText="No denied domains configured"
-                  items={() => activeSettings().deniedDomains}
-                  onSave={(deniedDomains) => updateSettings({ deniedDomains })}
-                />
-                <PolicyListEditor
-                  title="Allowed ports"
-                  description="Restrict outbound proxy connections to these TCP ports (1-65535). Empty allows all ports."
-                  placeholder="e.g. 443 or 3000"
-                  emptyText="All ports allowed (no port filter configured)"
-                  items={() => activeSettings().allowedPorts.map(String)}
-                  onSave={(entries) => {
-                    const parsed = parseAllowedPorts(entries);
-                    if (!parsed) {
-                      ctx.toast.show({
-                        title: "Sandbox",
-                        description: `Invalid port in "${entries.join(", ")}" (must be integers from 1 to 65535)`,
-                        variant: "error",
-                        icon: "circle-exclamation",
-                      });
-                      return false;
-                    }
-                    return updateSettings({ allowedPorts: parsed });
-                  }}
-                />
-                <SettingsSwitchRow
-                  ui={ctx.ui}
-                  title="Allow local port binding"
-                  description="Allow sandboxed processes to bind local TCP/UDP ports."
-                  checked={activeSettings().allowLocalBinding}
-                  disabled={busy()}
-                  onChange={(checked) => void updateSettings({ allowLocalBinding: checked })}
-                />
-                <SettingsSwitchRow
-                  ui={ctx.ui}
-                  title="Allow all Unix sockets"
-                  description="Allow access to any local Unix domain socket."
-                  checked={activeSettings().allowAllUnixSockets}
-                  disabled={busy()}
-                  onChange={(checked) => void updateSettings({ allowAllUnixSockets: checked })}
-                />
-                <PolicyListEditor
-                  title="Allowed Unix sockets"
-                  description="Specific Unix socket paths permitted inside the sandbox."
-                  placeholder="e.g. /var/run/docker.sock"
-                  emptyText="No Unix sockets configured"
-                  items={() => activeSettings().allowUnixSockets}
-                  onSave={(allowUnixSockets) => updateSettings({ allowUnixSockets })}
-                />
-                <SettingsSwitchRow
-                  ui={ctx.ui}
-                  title="SSH proxy"
-                  description="Proxy SSH traffic through the sandbox SOCKS5 proxy."
-                  checked={activeSettings().sshProxy}
-                  disabled={busy()}
-                  onChange={(checked) => void updateSettings({ sshProxy: checked })}
-                />
-                <SettingsSwitchRow
-                  ui={ctx.ui}
-                  title="Allow SSH agent socket"
-                  description="Forward SSH_AUTH_SOCK into the sandbox."
-                  checked={activeSettings().allowSSHAgentSocket}
-                  disabled={busy()}
-                  onChange={(checked) => void updateSettings({ allowSSHAgentSocket: checked })}
-                />
+                {logsExpanded() ? <ActivityLogViewer showRefresh /> : null}
               </SettingsCard>
-
-              {/* Filesystem Policies */}
-              <SettingsCard>
-                <div style={{ "font-weight": 600, "font-size": "14px" }}>Filesystem Policies</div>
-                <SettingsSwitchRow
-                  ui={ctx.ui}
-                  title="Enable filesystem sandbox"
-                  description="Enforce OS-level filesystem rules in shell commands (turn off for unrestricted shell filesystem access)."
-                  checked={!activeSettings().filesystemDisabled}
-                  disabled={busy()}
-                  onChange={(checked) => void updateSettings({ filesystemDisabled: !checked })}
-                />
-                <PolicyListEditor
-                  title="Allowed read paths"
-                  description="Directories and globs readable without prompting."
-                  placeholder="e.g. ~/.config or /opt/data"
-                  emptyText="No allowed read paths configured"
-                  items={() => activeSettings().allowRead}
-                  onSave={(allowRead) => updateSettings({ allowRead })}
-                />
-                <PolicyListEditor
-                  title="Denied read paths"
-                  description="Paths blocked from reading unless overridden by a more specific allowRead."
-                  placeholder="e.g. ~/.ssh or /home"
-                  emptyText="No denied read paths configured"
-                  items={() => activeSettings().denyRead}
-                  onSave={(denyRead) => updateSettings({ denyRead })}
-                />
-                <PolicyListEditor
-                  title="Allowed write paths"
-                  description="Directories writable without prompting (also grants read access)."
-                  placeholder="e.g. . or /tmp"
-                  emptyText="No allowed write paths configured"
-                  items={() => activeSettings().allowWrite}
-                  onSave={(allowWrite) => updateSettings({ allowWrite })}
-                />
-                <PolicyListEditor
-                  title="Denied write paths"
-                  description="Paths always blocked from writing (takes precedence over allowWrite)."
-                  placeholder="e.g. .env or *.pem"
-                  emptyText="No denied write paths configured"
-                  items={() => activeSettings().denyWrite}
-                  onSave={(denyWrite) => updateSettings({ denyWrite })}
-                />
-                <SettingsSwitchRow
-                  ui={ctx.ui}
-                  title="Deny mandatory CWD dotfiles"
-                  description="Block writes to .gitconfig, .bashrc, .mcp.json, etc. at project root."
-                  checked={activeSettings().denyMandatoryCwdFiles}
-                  disabled={busy()}
-                  onChange={(checked) => void updateSettings({ denyMandatoryCwdFiles: checked })}
-                />
-              </SettingsCard>
-            </>
-          ) : null}
-
-          {/* Advanced & Config Files */}
-          <SettingsCard>
-            <div style={{ "font-weight": 600, "font-size": "14px" }}>Advanced & Config Files</div>
-            {activeSettings().enabled ? (
-              <>
-                <PolicyListEditor
-                  title="Ignored violations"
-                  description="Suppress OS sandbox violation errors for specific commands and paths."
-                  placeholder="e.g. git: /tmp/git-lock"
-                  emptyText="No ignored violations configured"
-                  items={() => activeSettings().ignoreViolations}
-                  onSave={(ignoreViolations) => updateSettings({ ignoreViolations })}
-                />
-                <SettingsSwitchRow
-                  ui={ctx.ui}
-                  title="Enable sandbox_request_access tool"
-                  description="Expose sandbox_status and sandbox_request_access tools to the agent."
-                  checked={activeSettings().enableAccessRequestTool}
-                  disabled={busy()}
-                  onChange={(checked) => void updateSettings({ enableAccessRequestTool: checked })}
-                />
-              </>
             ) : null}
-            <SettingsSwitchRow
-              ui={ctx.ui}
-              title="Load project sandbox.json"
-              description="Global-only setting: load per-project .opencode/sandbox.json overrides."
-              checked={activeSettings().loadProjectConfig}
-              disabled={busy()}
-              onChange={(checked) => void updateSettings({ loadProjectConfig: checked })}
-            />
-            <SettingRow
-              title="Global configuration"
-              description={status().globalPath || "~/.config/opencode/sandbox.json"}
-            >
-              {status().globalPath ? (
-                <ctx.ui.Button
-                  variant="neutral"
-                  onClick={() => void openGlobalConfig()}
-                >
-                  Open global
-                </ctx.ui.Button>
-              ) : null}
-            </SettingRow>
-          </SettingsCard>
 
-          {/* Activity Log */}
-          {status().logExists ? (
+            {/* 5. Display & Controls (identical across all 3 plugins) */}
             <SettingsCard>
-              <button
-                type="button"
-                onClick={() => setLogsExpanded((v) => !v)}
-                style={{
-                  display: "flex",
-                  "align-items": "center",
-                  gap: "8px",
-                  background: "transparent",
-                  border: "none",
-                  padding: 0,
-                  color: "inherit",
-                  "font-weight": 600,
-                  "font-size": "14px",
-                  cursor: "pointer",
-                  "text-align": "left",
-                }}
-              >
-                <span style={{ "font-size": "12px", opacity: 0.75 }}>{logsExpanded() ? "▾" : "▸"}</span>
-                <span>Activity Log ({status().auditLog.length})</span>
-              </button>
-              {logsExpanded() ? <ActivityLogViewer showRefresh /> : null}
-            </SettingsCard>
-          ) : null}
+              <CardHeader
+                ui={ctx.ui}
+                icon="appearance"
+                title="Display & Controls"
+                description="Choose where quick shortcuts appear in OpenCode and manage configuration files."
+              />
 
-          {/* Links */}
-          <ctx.ui.SettingsSection title="Links">
-            <For each={SANDBOX_LINKS}>
-              {(link) => (
-                <ctx.ui.SettingsRow title={link.title} description={link.description}>
+              <SettingsSwitchRow
+                ui={ctx.ui}
+                id="show-bubble"
+                title="Show prompt bubble"
+                description="Show the Sandbox status bubble above the prompt box to quickly toggle protection or view logs."
+                checked={activeSettings().showBubble}
+                disabled={busy()}
+                divided
+                onChange={(checked) => void updateSettings({ showBubble: checked })}
+              />
+
+              <SettingsSwitchRow
+                ui={ctx.ui}
+                id="show-header-button"
+                title="Show header toggle button"
+                description="Show the Sandbox button in the window header to quickly enable or disable protection."
+                checked={activeSettings().showHeaderButton}
+                disabled={busy()}
+                divided
+                onChange={(checked) => void updateSettings({ showHeaderButton: checked })}
+              />
+
+              <SettingRow
+                title="Configuration file"
+                description={status().globalPath || "~/.config/opencode/sandbox.json"}
+                divided
+              >
+                {status().globalPath ? (
                   <ctx.ui.Button
                     variant="neutral"
-                    icon={link.icon}
-                    onClick={() => ctx.system.openExternal(link.url)}
+                    size="small"
+                    icon="open-file"
+                    onClick={() => void openGlobalConfig()}
                   >
-                    {link.label}
+                    Open sandbox.json
                   </ctx.ui.Button>
-                </ctx.ui.SettingsRow>
-              )}
-            </For>
-          </ctx.ui.SettingsSection>
-        </div>
-      ),
+                ) : null}
+              </SettingRow>
+
+              {/* Advanced settings drawer */}
+              <AdvancedDrawer
+                ui={ctx.ui}
+                label="Advanced configuration options"
+                open={advancedConfigOpen()}
+                onToggle={() => setAdvancedConfigOpen((prev) => !prev)}
+              >
+                <>
+                  <SettingsSwitchRow
+                      ui={ctx.ui}
+                      title="Load per-project sandbox.json"
+                      label="Load project sandbox.json"
+                      description="Allow projects to add stricter rules via .opencode/sandbox.json (projects can never weaken global safety)."
+                      tip="Global-only setting. Even when enabled, project files cannot disable the sandbox or relax denied paths."
+                      checked={activeSettings().loadProjectConfig}
+                      disabled={busy()}
+                      onChange={(checked) => void updateSettings({ loadProjectConfig: checked })}
+                    />
+                    {activeSettings().enabled ? (
+                      <>
+                        <SettingsSwitchRow
+                          ui={ctx.ui}
+                          title="Let AI request access via tool"
+                          label="Enable sandbox_request_access tool"
+                          description="Expose sandbox_status and sandbox_request_access tools so the AI can formally ask for extra access."
+                          checked={activeSettings().enableAccessRequestTool}
+                          disabled={busy()}
+                          divided
+                          onChange={(checked) => void updateSettings({ enableAccessRequestTool: checked })}
+                        />
+                        <PolicyListEditor
+                          title="Ignored violations"
+                          inputLabel="Add Ignored violations"
+                          description="Silence known harmless OS sandbox warnings for specific commands and paths."
+                          tip="Format: command: /path/to/ignore (for example, git: /tmp/git-lock)."
+                          placeholder="e.g. git: /tmp/git-lock"
+                          emptyText="No ignored violations configured"
+                          divided
+                          splitPattern={/\n+/}
+                          items={() => activeSettings().ignoreViolations}
+                          onSave={(ignoreViolations) => updateSettings({ ignoreViolations })}
+                        />
+                      </>
+                    ) : null}
+                </>
+              </AdvancedDrawer>
+            </SettingsCard>
+
+            {/* 6. OpenCode Security Suite (identical across all 3 plugins) */}
+            {companions().length > 0 ? (
+              <SettingsCard
+                border={
+                  missingCompanions().length > 0
+                    ? `1px solid rgba(${PALETTE.caution.rgb}, 0.45)`
+                    : undefined
+                }
+                background={
+                  missingCompanions().length > 0
+                    ? `rgba(${PALETTE.caution.rgb}, 0.05)`
+                    : undefined
+                }
+              >
+                <CardHeader
+                  ui={ctx.ui}
+                  icon="shield"
+                  title="OpenCode Security Suite"
+                  badge={
+                    missingCompanions().length === 0
+                      ? { label: "Complete (3/3)", tone: "safe", dot: true }
+                      : { label: `${3 - missingCompanions().length}/3 installed`, tone: "caution" }
+                  }
+                  description={
+                    missingCompanions().length > 0
+                      ? "Sandbox protects built-in file, terminal, and web tools. Add the companion plugins below to also sandbox MCP servers and block websearch, redirect, and secret leaks."
+                      : "All three companion security plugins are installed and working together."
+                  }
+                  actions={
+                    <>
+                      <ctx.ui.Button
+                        variant="neutral"
+                        size="small"
+                        disabled={busy()}
+                        onClick={() => void checkPluginUpdates()}
+                      >
+                        Check Updates
+                      </ctx.ui.Button>
+                      {status().selfUpdate?.updateAvailable ? (
+                        <ctx.ui.Button
+                          variant="contrast"
+                          size="small"
+                          disabled={busy()}
+                          onClick={() =>
+                            void updateSecurityPlugin("opencode-sandbox", "update opencode-sandbox")
+                          }
+                        >
+                          Update Sandbox (v{status().selfUpdate?.latestVersion})
+                        </ctx.ui.Button>
+                      ) : null}
+                      {outdatedPlugins().length > 1 ? (
+                        <ctx.ui.Button
+                          variant="contrast"
+                          size="small"
+                          disabled={busy()}
+                          onClick={() => void updateSecurityPlugin("all", "update all security plugins")}
+                        >
+                          Update All
+                        </ctx.ui.Button>
+                      ) : null}
+                      {missingCompanions().length > 1 ? (
+                        <ctx.ui.Button
+                          variant="contrast"
+                          size="small"
+                          disabled={busy()}
+                          onClick={() => void installCompanion("all", "install companion plugins")}
+                        >
+                          Install Both
+                        </ctx.ui.Button>
+                      ) : null}
+                    </>
+                  }
+                />
+
+                <div style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
+                  <For each={companions()}>
+                    {(comp) => {
+                      const badge: { label: string; tone: BadgeTone } = comp.failedError
+                        ? { label: "Failed", tone: "danger" }
+                        : comp.pendingRestart
+                          ? { label: "Restart OpenCode", tone: "caution" }
+                          : comp.installed
+                            ? { label: "Installed", tone: "safe" }
+                            : { label: "Not installed", tone: "caution" };
+                      return (
+                        <div
+                          style={{
+                            ...ITEM_CARD_STYLE,
+                            display: "flex",
+                            "justify-content": "space-between",
+                            "align-items": "center",
+                            gap: "12px",
+                            "flex-wrap": "wrap",
+                          }}
+                        >
+                          <div style={{ flex: "1 1 260px" }}>
+                            <div style={{ display: "flex", "align-items": "center", gap: "8px", "flex-wrap": "wrap" }}>
+                              <strong style={{ "font-size": "13px" }}>{comp.title}</strong>
+                              <StatusBadge tone={badge.tone} label={badge.label} dot />
+                              {comp.installedVersion ? (
+                                <span style={{ "font-size": "11px", opacity: 0.6 }}>
+                                  v{comp.installedVersion}
+                                </span>
+                              ) : null}
+                            </div>
+                            <div style={{ "font-size": "12px", opacity: 0.78, "margin-top": "3px", "line-height": "1.4" }}>
+                              {comp.installed ? comp.summary : comp.recommendation}
+                            </div>
+                            {comp.failedError ? (
+                              <div style={{ "font-size": "11px", color: PALETTE.danger.color, "margin-top": "3px" }}>
+                                {comp.failedError}
+                              </div>
+                            ) : null}
+                          </div>
+                          <div style={{ display: "flex", gap: "6px", "align-items": "center", "flex-wrap": "wrap" }}>
+                            {comp.updateAvailable && comp.latestVersion ? (
+                              <ctx.ui.Button
+                                variant="contrast"
+                                size="small"
+                                disabled={busy()}
+                                onClick={() =>
+                                  void updateSecurityPlugin(comp.id, `update ${comp.title}`)
+                                }
+                              >
+                                Update to v{comp.latestVersion}
+                              </ctx.ui.Button>
+                            ) : null}
+                            <ctx.ui.Button
+                              variant="neutral"
+                              size="small"
+                              icon="github"
+                              onClick={() => void ctx.system.openExternal(comp.repoUrl)}
+                            >
+                              GitHub
+                            </ctx.ui.Button>
+                            <ctx.ui.Button
+                              variant="neutral"
+                              size="small"
+                              icon="cube"
+                              onClick={() => void ctx.system.openExternal(comp.npmUrl)}
+                            >
+                              npm
+                            </ctx.ui.Button>
+                            {!comp.installed ? (
+                              <ctx.ui.Button
+                                variant="contrast"
+                                size="small"
+                                disabled={busy()}
+                                onClick={() => void installCompanion(comp.id, `install ${comp.title}`)}
+                              >
+                                Install {comp.title}
+                              </ctx.ui.Button>
+                            ) : null}
+                          </div>
+                        </div>
+                      );
+                    }}
+                  </For>
+                </div>
+              </SettingsCard>
+            ) : null}
+
+            {/* 7. Links */}
+            <ctx.ui.SettingsSection title="Links">
+              <For each={SANDBOX_LINKS}>
+                {(link) => (
+                  <ctx.ui.SettingsRow title={link.title} description={link.description}>
+                    <ctx.ui.Button
+                      variant="neutral"
+                      icon={link.icon}
+                      onClick={() => ctx.system.openExternal(link.url)}
+                    >
+                      {link.label}
+                    </ctx.ui.Button>
+                  </ctx.ui.SettingsRow>
+                )}
+              </For>
+            </ctx.ui.SettingsSection>
+          </div>
+        );
+      },
     });
 
     ctx.add(Command, () => ({

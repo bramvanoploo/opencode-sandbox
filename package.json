@@ -1,6 +1,6 @@
 {
   "name": "@bramvanoploo/opencode-sandbox",
-  "version": "0.8.2",
+  "version": "0.9.0",
   "description": "OS-level sandboxing plugin for OpenCode with native permission prompts",
   "homepage": "https://github.com/bramvanoploo/opencode-sandbox#readme",
   "repository": {
