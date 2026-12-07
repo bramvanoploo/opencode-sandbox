@@ -1,7 +1,13 @@
 import { define as defineTuiPlugin } from "@opencode/plugin/tui/plugin";
 import type { ToastVariant } from "@opencode/plugin/tui/context";
-import type { CompanionPluginId } from "./companions.js";
-import { extractNotifyPayload, formatRpcError, isRecord, SandboxRpc } from "./rpc.js";
+import type { CompanionPluginId, TriadPluginId } from "./companions.js";
+import {
+  extractNotifyPayload,
+  formatRpcError,
+  getOutdatedPlugins,
+  isRecord,
+  SandboxRpc,
+} from "./rpc.js";
 
 function asToastVariant(value: unknown): ToastVariant {
   if (value === "info" || value === "success" || value === "warning" || value === "error") {
@@ -134,6 +140,65 @@ export default defineTuiPlugin({
                 variant: "error",
                 title: "Sandbox",
                 message: `Failed to install companion plugin: ${formatRpcError(error)}`,
+              });
+            }
+          },
+        },
+        {
+          id: "sandbox.update-plugins",
+          title: "Sandbox: Check & update security plugins",
+          description: "Check npm for updates and update opencode-sandbox and companion plugins",
+          group: "Sandbox",
+          palette: true,
+          run: async () => {
+            const showUpToDateToast = () =>
+              context.ui.toast.show({
+                variant: "info",
+                title: "Sandbox",
+                message: "All installed security plugins are up to date.",
+              });
+            try {
+              const check = (await rpc.checkUpdates({})) as { ok?: boolean; updatesAvailable?: number };
+              if (check.updatesAvailable === 0) {
+                showUpToDateToast();
+                return;
+              }
+              const status = (await rpc.status({})) as {
+                selfUpdate?: { id: string; title: string; installedVersion?: string; latestVersion?: string; updateAvailable: boolean; packageName: string };
+                companions?: Array<{ id: string; title: string; installedVersion?: string; latestVersion?: string; updateAvailable?: boolean; packageName: string }>;
+              };
+              const candidates = getOutdatedPlugins(status);
+              if (candidates.length === 0) {
+                showUpToDateToast();
+                return;
+              }
+              const choice = await context.ui.dialog.select<string>({
+                title: "Update Security Plugins",
+                placeholder: "Choose a plugin to update",
+                options: [
+                  ...(candidates.length > 1
+                    ? [
+                        {
+                          title: `Update all (${candidates.length} outdated)`,
+                          value: "all",
+                          description: candidates.map((c) => `${c.title} -> v${c.latestVersion}`).join(", "),
+                        },
+                      ]
+                    : []),
+                  ...candidates.map((c) => ({
+                    title: `Update ${c.title} (${c.installedVersion ?? "?"} -> v${c.latestVersion})`,
+                    value: c.id,
+                    description: c.packageName,
+                  })),
+                ],
+              });
+              if (!choice) return;
+              await rpc.updatePlugin({ id: choice as TriadPluginId | "all" });
+            } catch (error) {
+              context.ui.toast.show({
+                variant: "error",
+                title: "Sandbox",
+                message: `Failed to update plugin: ${formatRpcError(error)}`,
               });
             }
           },

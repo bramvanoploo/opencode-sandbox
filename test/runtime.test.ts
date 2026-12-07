@@ -387,3 +387,29 @@ test("wrapShellCommand injects ssh() on darwin only for POSIX shells", async (t)
   assert.equal(wrappedCommands[1], "ssh host");
   assert.equal(wrappedCommands[2], "ssh host");
 });
+
+test("buildRuntimeConfig unconditionally protects security configs even when denyWrite is customized", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "opencode-sandbox-mandatory-"));
+  try {
+    const rtCfg = buildRuntimeConfig({
+      config: {
+        ...DEFAULT_CONFIG,
+        filesystem: {
+          denyRead: [],
+          allowWrite: ["."],
+          denyWrite: [".env"],
+          denyMandatoryCwdFiles: true,
+        },
+      },
+      allowances: { domains: [], readPaths: [], writePaths: [] },
+      baseCwd: cwd,
+    });
+    const denyWrite = rtCfg.filesystem.denyWrite ?? [];
+    assert.ok(denyWrite.includes(join(cwd, ".env")));
+    assert.ok(denyWrite.includes(join(cwd, ".opencode/leak-guard.json")));
+    assert.ok(denyWrite.includes(join(cwd, ".opencode/sandbox.json")));
+    assert.ok(denyWrite.includes(join(cwd, "opencode.json")));
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});

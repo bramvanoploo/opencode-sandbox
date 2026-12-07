@@ -1,9 +1,34 @@
 import { Rpc } from "@opencode/plugin/rpc";
 import type { PersistScope } from "./config.js";
 import type { AuditEntry } from "./audit-log.js";
-import type { CompanionPluginStatus } from "./companions.js";
+import type { CompanionPluginStatus, PluginUpdateInfo, TriadPluginId } from "./companions.js";
 
-export type { AuditEntry, CompanionPluginStatus, PersistScope };
+export type { AuditEntry, CompanionPluginStatus, PersistScope, PluginUpdateInfo, TriadPluginId };
+
+export const TRIAD_PLUGIN_IDS: readonly TriadPluginId[] = [
+  "opencode-sandbox",
+  "opencode-mcp-sandbox",
+  "opencode-leak-guard",
+];
+
+export interface OutdatedPluginItem {
+  id: string;
+  title: string;
+  packageName: string;
+  installedVersion?: string;
+  latestVersion?: string;
+  updateAvailable?: boolean;
+}
+
+export function getOutdatedPlugins(status: {
+  selfUpdate?: OutdatedPluginItem;
+  companions?: ReadonlyArray<OutdatedPluginItem>;
+}): OutdatedPluginItem[] {
+  return [
+    ...(status.selfUpdate?.updateAvailable ? [status.selfUpdate] : []),
+    ...(status.companions ?? []).filter((c) => c.updateAvailable),
+  ];
+}
 
 export interface SandboxSettingsSnapshot {
   enabled: boolean;
@@ -47,7 +72,14 @@ export interface SandboxStatusPayload {
   logExists?: boolean;
   settings: SandboxSettingsSnapshot;
   globalSettings: SandboxSettingsSnapshot;
-  companions?: CompanionPluginStatus[];
+  companions?: Array<
+    CompanionPluginStatus & {
+      installedVersion?: string;
+      latestVersion?: string;
+      updateAvailable?: boolean;
+    }
+  >;
+  selfUpdate?: PluginUpdateInfo;
 }
 
 export const DEFAULT_SETTINGS_SNAPSHOT: SandboxSettingsSnapshot = {
@@ -125,6 +157,9 @@ const COMPANION_STATUS_SCHEMA = {
     active: { type: "boolean" },
     pendingRestart: { type: "boolean" },
     failedError: { type: "string" },
+    installedVersion: { type: "string" },
+    latestVersion: { type: "string" },
+    updateAvailable: { type: "boolean" },
   },
   required: [
     "id",
@@ -138,6 +173,21 @@ const COMPANION_STATUS_SCHEMA = {
     "active",
     "pendingRestart",
   ],
+  additionalProperties: false,
+} as const;
+
+const PLUGIN_UPDATE_INFO_SCHEMA = {
+  type: "object",
+  properties: {
+    id: { type: "string", enum: TRIAD_PLUGIN_IDS },
+    packageName: { type: "string" },
+    title: { type: "string" },
+    installedVersion: { type: "string" },
+    latestVersion: { type: "string" },
+    updateAvailable: { type: "boolean" },
+    checkedAt: { type: "number" },
+  },
+  required: ["id", "packageName", "title", "updateAvailable"],
   additionalProperties: false,
 } as const;
 
@@ -179,6 +229,7 @@ export const SandboxRpc = Rpc.define({
           settings: SETTINGS_SNAPSHOT_SCHEMA,
           globalSettings: SETTINGS_SNAPSHOT_SCHEMA,
           companions: { type: "array", items: COMPANION_STATUS_SCHEMA },
+          selfUpdate: PLUGIN_UPDATE_INFO_SCHEMA,
         },
         required: [
           "enabled",
@@ -288,6 +339,40 @@ export const SandboxRpc = Rpc.define({
         type: "object",
         properties: {
           id: { type: "string", enum: ["opencode-mcp-sandbox", "opencode-leak-guard", "all"] },
+        },
+        required: ["id"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          ok: { type: "boolean" },
+          message: { type: "string" },
+        },
+        required: ["ok", "message"],
+        additionalProperties: false,
+      },
+    },
+    checkUpdates: {
+      input: { type: "object", additionalProperties: false },
+      output: {
+        type: "object",
+        properties: {
+          ok: { type: "boolean" },
+          updatesAvailable: { type: "number" },
+        },
+        required: ["ok", "updatesAvailable"],
+        additionalProperties: false,
+      },
+    },
+    updatePlugin: {
+      input: {
+        type: "object",
+        properties: {
+          id: {
+            type: "string",
+            enum: [...TRIAD_PLUGIN_IDS, "all"],
+          },
         },
         required: ["id"],
         additionalProperties: false,

@@ -9,11 +9,12 @@ import {
   type IconName,
 } from "@opencode/plugin/gui";
 import { createEffect, createSignal, For, type JSX } from "solid-js";
-import type { CompanionPluginId, CompanionPluginStatus } from "./companions.js";
+import type { CompanionPluginId, CompanionPluginStatus, TriadPluginId } from "./companions.js";
 import {
   DEFAULT_SETTINGS_SNAPSHOT,
   extractNotifyPayload,
   formatRpcError,
+  getOutdatedPlugins,
   isRecord,
   parseAllowedPorts,
   SandboxRpc,
@@ -864,12 +865,33 @@ export default Plugin.define({
 
     const openGlobalConfig = () => openGlobalConfigPath(status().globalPath, ctx);
 
-    const companions = (): CompanionPluginStatus[] => status().companions ?? [];
+    const companions = () => status().companions ?? [];
     const missingCompanions = () => companions().filter((c) => !c.installed);
+    const outdatedPlugins = () => getOutdatedPlugins(status());
 
     const installCompanion = (id: CompanionPluginId | "all", label: string) =>
       runAction(label, async () => {
         await ctx.client.rpc(SandboxRpc).installCompanion({ id }, rpcOptions());
+        await refreshStatus();
+      });
+
+    const checkPluginUpdates = () =>
+      runAction("check for plugin updates", async () => {
+        const res = (await ctx.client.rpc(SandboxRpc).checkUpdates({}, rpcOptions())) as {
+          updatesAvailable?: number;
+        };
+        await refreshStatus();
+        if (res?.updatesAvailable === 0) {
+          ctx.toast.show({
+            title: "Sandbox",
+            description: "All installed security plugins are up to date.",
+          });
+        }
+      });
+
+    const updateSecurityPlugin = (id: TriadPluginId | "all", label: string) =>
+      runAction(label, async () => {
+        await ctx.client.rpc(SandboxRpc).updatePlugin({ id }, rpcOptions());
         await refreshStatus();
       });
 
@@ -1245,16 +1267,48 @@ export default Plugin.define({
                     )}
                   </div>
                 </div>
-                {missingCompanions().length > 1 ? (
+                <div style={{ display: "flex", gap: "6px", "align-items": "center", "flex-wrap": "wrap" }}>
                   <ctx.ui.Button
-                    variant="contrast"
+                    variant="neutral"
                     size="small"
                     disabled={busy()}
-                    onClick={() => void installCompanion("all", "install companion plugins")}
+                    onClick={() => void checkPluginUpdates()}
                   >
-                    Install Both
+                    Check Updates
                   </ctx.ui.Button>
-                ) : null}
+                  {status().selfUpdate?.updateAvailable ? (
+                    <ctx.ui.Button
+                      variant="contrast"
+                      size="small"
+                      disabled={busy()}
+                      onClick={() =>
+                        void updateSecurityPlugin("opencode-sandbox", "update opencode-sandbox")
+                      }
+                    >
+                      Update Sandbox (v{status().selfUpdate?.latestVersion})
+                    </ctx.ui.Button>
+                  ) : null}
+                  {outdatedPlugins().length > 1 ? (
+                    <ctx.ui.Button
+                      variant="contrast"
+                      size="small"
+                      disabled={busy()}
+                      onClick={() => void updateSecurityPlugin("all", "update all security plugins")}
+                    >
+                      Update All
+                    </ctx.ui.Button>
+                  ) : null}
+                  {missingCompanions().length > 1 ? (
+                    <ctx.ui.Button
+                      variant="contrast"
+                      size="small"
+                      disabled={busy()}
+                      onClick={() => void installCompanion("all", "install companion plugins")}
+                    >
+                      Install Both
+                    </ctx.ui.Button>
+                  ) : null}
+                </div>
               </div>
               <div style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
                 <For each={companions()}>
@@ -1307,6 +1361,18 @@ export default Plugin.define({
                           ) : null}
                         </div>
                         <div style={{ display: "flex", gap: "6px", "align-items": "center" }}>
+                          {comp.updateAvailable && comp.latestVersion ? (
+                            <ctx.ui.Button
+                              variant="contrast"
+                              size="small"
+                              disabled={busy()}
+                              onClick={() =>
+                                void updateSecurityPlugin(comp.id, `update ${comp.title}`)
+                              }
+                            >
+                              Update to v{comp.latestVersion}
+                            </ctx.ui.Button>
+                          ) : null}
                           <ctx.ui.Button
                             variant="neutral"
                             size="small"

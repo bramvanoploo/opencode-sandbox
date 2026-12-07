@@ -6,11 +6,14 @@ import type { Context as PluginContext } from "@opencode/plugin/promise/plugin";
 import type { RpcRegistration } from "@opencode/plugin/promise/rpc";
 
 import {
+  createPluginUpdateTracker,
   detectCompanionPlugins,
   getOpenCodeConfigCandidates,
   installCompanionPlugins,
+  UPDATE_CHECK_INTERVAL_MS,
   type CompanionPluginId,
   type LoadedPluginInfo,
+  type TriadPluginId,
 } from "./companions.js";
 
 import {
@@ -40,7 +43,7 @@ import {
 } from "./hooks.js";
 import { PermissionCoordinator } from "./permissions.js";
 import { canonicalizePath, findMalformedGlobPatterns } from "./policy.js";
-import { isRecord, SandboxRpc } from "./rpc.js";
+import { isRecord, SandboxRpc, TRIAD_PLUGIN_IDS } from "./rpc.js";
 import {
   clearSessionAllowances,
   initializeSandbox,
@@ -55,6 +58,8 @@ export interface SandboxPluginDeps {
   platform?: NodeJS.Platform;
   nodeVersion?: string;
   installPlugin?: (packageName: string) => Promise<void>;
+  updatePlugin?: (packageName: string) => Promise<void>;
+  fetchLatestVersion?: (packageName: string) => Promise<string | undefined>;
 }
 
 function isEnvNoSandbox(): boolean {
@@ -409,24 +414,57 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
         }
       })();
 
-      const getCompanionStatuses = async (paths = getConfigPaths(defaultCwd)) => {
-        let loadedPlugins: ReadonlyArray<LoadedPluginInfo> = [];
+      const updateTracker = createPluginUpdateTracker("opencode-sandbox", {
+        fetchLatestVersion: deps.fetchLatestVersion,
+        updatePlugin: deps.updatePlugin,
+      });
+
+      const getLoadedPlugins = async (): Promise<ReadonlyArray<LoadedPluginInfo>> => {
         try {
           const pluginApi = (ctx as unknown as {
             plugin?: { list?: () => Promise<{ data?: ReadonlyArray<LoadedPluginInfo> }> };
           }).plugin;
           const listed = await pluginApi?.list?.();
-          if (Array.isArray(listed?.data)) loadedPlugins = listed.data;
+          if (Array.isArray(listed?.data)) return listed.data;
         } catch {
           // Ignore plugin list errors.
         }
-        return detectCompanionPlugins(
+        return [];
+      };
+
+      const runSilentUpdateCheck = () => {
+        void getLoadedPlugins()
+          .then((plugins) => updateTracker.checkAll(plugins))
+          .catch(() => {});
+      };
+      runSilentUpdateCheck();
+      const updateTimer = setInterval(runSilentUpdateCheck, UPDATE_CHECK_INTERVAL_MS);
+      updateTimer.unref?.();
+
+      const getCompanionStatuses = async (
+        paths = getConfigPaths(defaultCwd),
+        preloadedPlugins?: ReadonlyArray<LoadedPluginInfo>,
+      ) => {
+        const loadedPlugins = preloadedPlugins ?? (await getLoadedPlugins());
+        const raw = detectCompanionPlugins(
           loadedPlugins,
           getOpenCodeConfigCandidates(dirname(paths.globalPath), defaultCwd),
         );
+        return updateTracker.enrichCompanions(raw, loadedPlugins);
       };
 
-      let installInFlight: Promise<{ ok: boolean; message: string }> | null = null;
+      let pluginOpInFlight: Promise<{ ok: boolean; message: string }> | null = null;
+      const enqueuePluginOp = async (
+        op: () => Promise<{ ok: boolean; message: string }>,
+      ): Promise<{ ok: boolean; message: string }> => {
+        const next = (pluginOpInFlight ? pluginOpInFlight.catch(() => undefined) : Promise.resolve()).then(op);
+        pluginOpInFlight = next;
+        try {
+          return await next;
+        } finally {
+          if (pluginOpInFlight === next) pluginOpInFlight = null;
+        }
+      };
 
       rpcRegistration = await ctx.rpc.register(SandboxRpc, {
         status: async () => {
@@ -437,6 +475,7 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
             readConfigLayer(paths.globalPath),
             {},
           );
+          const loadedPlugins = await getLoadedPlugins();
           return {
             enabled: sandboxEnabled,
             initialized: sandboxInitialized,
@@ -460,7 +499,8 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
             })(),
             settings: toSettingsSnapshot(config),
             globalSettings: toSettingsSnapshot(globalOnlyConfig),
-            companions: await getCompanionStatuses(paths),
+            companions: await getCompanionStatuses(paths, loadedPlugins),
+            selfUpdate: updateTracker.getSelfStatus(loadedPlugins),
           };
         },
         clearLog: async () => {
@@ -630,21 +670,39 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
             return result;
           }
           const id = data.id as CompanionPluginId | "all";
-          const runInstall = async () => {
+          return enqueuePluginOp(async () => {
             const statuses = await getCompanionStatuses();
             const result = await installCompanionPlugins(id, statuses, deps.installPlugin);
             await runtime.emitNotify(result.ok ? "info" : "error", result.message, "Sandbox");
             return result;
-          };
-          const next = (installInFlight ? installInFlight.catch(() => undefined) : Promise.resolve()).then(
-            runInstall,
-          );
-          installInFlight = next;
-          try {
-            return await next;
-          } finally {
-            if (installInFlight === next) installInFlight = null;
+          });
+        },
+        checkUpdates: async () => {
+          const loadedPlugins = await getLoadedPlugins();
+          await updateTracker.checkAll(loadedPlugins, true);
+          const comps = await getCompanionStatuses(getConfigPaths(defaultCwd), loadedPlugins);
+          const self = updateTracker.getSelfStatus(loadedPlugins);
+          const updatesAvailable =
+            (self.updateAvailable ? 1 : 0) + comps.filter((c) => c.updateAvailable).length;
+          return { ok: true, updatesAvailable };
+        },
+        updatePlugin: async (input) => {
+          const data = isRecord(input) ? input : {};
+          const rawId = data.id;
+          if (
+            rawId !== "all" &&
+            !TRIAD_PLUGIN_IDS.includes(rawId as TriadPluginId)
+          ) {
+            return { ok: false, message: `Invalid plugin id: ${String(rawId ?? "")}.` };
           }
+          return enqueuePluginOp(async () => {
+            const result = await updateTracker.updateTarget(
+              rawId as TriadPluginId | "all",
+              await getLoadedPlugins(),
+            );
+            await runtime.emitNotify(result.ok ? "info" : "error", result.message, "Sandbox");
+            return result;
+          });
         },
       });
 
@@ -682,6 +740,7 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
       }
 
       return async () => {
+        clearInterval(updateTimer);
         lifecycleEpoch++;
         eventController.abort();
         await Promise.allSettled([enableInFlight, disableInFlight]);

@@ -42,6 +42,8 @@ See [`sandbox.json`](../sandbox.json) for an example configuration.
 
     // Writes: denyWrite takes precedence over allowWrite and is never prompted.
     // allowWrite also grants read access to the same paths.
+    // Note: OpenCode and security plugin config/audit paths are always protected
+    // (unless filesystem.denyMandatoryCwdFiles is false), even if denyWrite is customized.
     "allowWrite": [".", "/tmp"],
     "denyWrite": [
       ".env",
@@ -49,6 +51,8 @@ See [`sandbox.json`](../sandbox.json) for an example configuration.
       "*.pem",
       "*.key",
       ".opencode/sandbox.json",
+      ".opencode/leak-guard.json",
+      ".opencode/mcp-sandbox.json",
       "opencode.json",
       "opencode.jsonc",
       ".opencode/opencode.json",
@@ -56,6 +60,10 @@ See [`sandbox.json`](../sandbox.json) for an example configuration.
       "~/.config/opencode/sandbox.json",
       "~/.config/opencode/sandbox-audit.jsonl",
       "~/.config/opencode/sandbox-audit.jsonl.1",
+      "~/.config/opencode/leak-guard.json",
+      "~/.config/opencode/leak-guard-audit.jsonl",
+      "~/.config/opencode/leak-guard-audit.jsonl.1",
+      "~/.config/opencode/mcp-sandbox.json",
       "~/.config/opencode/opencode.json",
       "~/.config/opencode/opencode.jsonc"
     ]

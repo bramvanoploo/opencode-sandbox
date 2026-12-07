@@ -522,6 +522,14 @@ test("DEFAULT_CONFIG protects audit log files and loadConfig stat cache invalida
   assert.ok(
     DEFAULT_CONFIG.filesystem?.denyWrite?.includes("~/.config/opencode/sandbox-audit.jsonl.1"),
   );
+  assert.ok(DEFAULT_CONFIG.filesystem?.denyWrite?.includes("~/.config/opencode/leak-guard.json"));
+  assert.ok(
+    DEFAULT_CONFIG.filesystem?.denyWrite?.includes("~/.config/opencode/leak-guard-audit.jsonl"),
+  );
+  assert.ok(
+    DEFAULT_CONFIG.filesystem?.denyWrite?.includes("~/.config/opencode/leak-guard-audit.jsonl.1"),
+  );
+  assert.ok(DEFAULT_CONFIG.filesystem?.denyWrite?.includes(".opencode/leak-guard.json"));
 
   const root = mkdtempSync(join(tmpdir(), "opencode-sandbox-cache-"));
   const globalDir = join(root, "global");

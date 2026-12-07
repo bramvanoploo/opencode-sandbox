@@ -13,6 +13,7 @@ import {
 import {
   addDomainToConfig,
   addReadPathToConfig,
+  MANDATORY_SECURITY_DENY_WRITE,
   addWritePathToConfig,
   getConfigPaths,
   type PersistScope,
@@ -535,10 +536,15 @@ export class PermissionCoordinator {
       });
     }
 
+    const effectiveDenyWrite =
+      config.filesystem?.denyMandatoryCwdFiles !== false
+        ? [...(config.filesystem?.denyWrite ?? []), ...MANDATORY_SECURITY_DENY_WRITE]
+        : (config.filesystem?.denyWrite ?? []);
+
     const writeDecision = decideWritePolicy(
       targetPath,
       this.effectiveAllowances(config).writePaths,
-      config.filesystem?.denyWrite ?? [],
+      effectiveDenyWrite,
       this.defaultCwd,
     );
     if (writeDecision === "deny") {

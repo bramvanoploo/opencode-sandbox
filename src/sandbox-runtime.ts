@@ -6,7 +6,7 @@ import type {
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-import type { SandboxConfig } from "./config.js";
+import { MANDATORY_SECURITY_DENY_WRITE, type SandboxConfig } from "./config.js";
 import { canonicalizePath, expandPath, hasGlobMeta, resolveGlobPattern } from "./policy.js";
 
 export interface SessionAllowances {
@@ -144,7 +144,15 @@ export function buildRuntimeConfig({
       allowWrite: readOnly
         ? []
         : canonicalizeFilesystemPatterns(effective.writePaths, baseCwd),
-      denyWrite: canonicalizeFilesystemPatterns(config.filesystem?.denyWrite ?? [], baseCwd),
+      denyWrite: canonicalizeFilesystemPatterns(
+        [
+          ...(config.filesystem?.denyWrite ?? []),
+          ...(config.filesystem?.denyMandatoryCwdFiles !== false
+            ? MANDATORY_SECURITY_DENY_WRITE
+            : []),
+        ],
+        baseCwd,
+      ),
       denyMandatoryCwdFiles: config.filesystem?.denyMandatoryCwdFiles,
     } as SandboxRuntimeConfig["filesystem"],
     ignoreViolations: config.ignoreViolations,

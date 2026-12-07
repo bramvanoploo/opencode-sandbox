@@ -11,7 +11,7 @@ Sandboxes OpenCode like this:
 
 ## Companion Plugins
 
-`@bramvanoploo/opencode-sandbox` is designed to work alongside two strongly recommended **companion plugins** (which can also be installed directly from **Settings → Sandbox** in OpenCode Desktop or via `sandbox.install-companions` in the TUI):
+`@bramvanoploo/opencode-sandbox` is designed to work alongside two strongly recommended **companion plugins** (which can be installed and updated—along with `opencode-sandbox` itself—directly from **Settings → Sandbox** in OpenCode Desktop or via `sandbox.install-companions` / `sandbox.update-plugins` in the TUI):
 
 - **`@bramvanoploo/opencode-sandbox`** (this plugin) sandboxes OpenCode's built-in file tools (`read`, `write`, `edit`, `patch`, `glob`, `grep`, `list`, `cd`), `webfetch`, and `shell`/`bash` commands.
 - **[`@bramvanoploo/opencode-mcp-sandbox`](https://github.com/bramvanoploo/opencode-mcp-sandbox)** ([npm](https://www.npmjs.com/package/@bramvanoploo/opencode-mcp-sandbox)) sandboxes **local and remote MCP servers** — closing the gap that `opencode-sandbox` cannot intercept.

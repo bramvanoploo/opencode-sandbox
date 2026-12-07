@@ -83,6 +83,8 @@ function createHarness(
     platform?: NodeJS.Platform;
     createManager?: () => ISandboxManager;
     installPlugin?: (packageName: string) => Promise<void>;
+    updatePlugin?: (packageName: string) => Promise<void>;
+    fetchLatestVersion?: (packageName: string) => Promise<string | undefined>;
   } = {},
 ) {
   const { manager, state } = createMockManager();
@@ -257,6 +259,8 @@ function createHarness(
     platform: options.platform ?? "linux",
     nodeVersion: "24.0.0",
     ...(options.installPlugin ? { installPlugin: options.installPlugin } : {}),
+    ...(options.updatePlugin ? { updatePlugin: options.updatePlugin } : {}),
+    fetchLatestVersion: options.fetchLatestVersion ?? (async () => undefined),
   });
 
   return {
@@ -1733,6 +1737,53 @@ test("installCompanion RPC installs requested companion and emits notify", async
       (e) => e.name === "notify" && e.data?.variant === "info" && e.data?.message === res.message,
     ),
   );
+});
+
+test("checkUpdates and updatePlugin RPCs check versions, reject invalid ids, and serialize updates", async (t) => {
+  const { projectDir } = setupTempEnv(t);
+  let activeUpdates = 0;
+  let maxConcurrentUpdates = 0;
+  const updated: string[] = [];
+
+  const h = createHarness(projectDir, {
+    fetchLatestVersion: async (pkg) =>
+      pkg === "@bramvanoploo/opencode-sandbox" ? "99.0.0" : undefined,
+    updatePlugin: async (pkg) => {
+      activeUpdates++;
+      maxConcurrentUpdates = Math.max(maxConcurrentUpdates, activeUpdates);
+      await new Promise((r) => setTimeout(r, 15));
+      updated.push(pkg);
+      activeUpdates--;
+    },
+  });
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  const checkRes = (await h.rpcHandlers.get("checkUpdates")!({})) as {
+    ok: boolean;
+    updatesAvailable: number;
+  };
+  assert.equal(checkRes.ok, true);
+  assert.equal(checkRes.updatesAvailable, 1);
+
+  const invalidRes = (await h.rpcHandlers.get("updatePlugin")!({ id: "bad-id" })) as {
+    ok: boolean;
+    message: string;
+  };
+  assert.equal(invalidRes.ok, false);
+  assert.match(invalidRes.message, /Invalid plugin id/);
+
+  const [r1, r2] = (await Promise.all([
+    h.rpcHandlers.get("updatePlugin")!({ id: "opencode-sandbox" }),
+    h.rpcHandlers.get("updatePlugin")!({ id: "opencode-mcp-sandbox" }),
+  ])) as Array<{ ok: boolean; message: string }>;
+  assert.equal(r1.ok, true);
+  assert.equal(r2.ok, true);
+  assert.equal(maxConcurrentUpdates, 1);
+  assert.deepEqual(updated, [
+    "@bramvanoploo/opencode-sandbox",
+    "@bramvanoploo/opencode-mcp-sandbox",
+  ]);
 });
 
 test("security hardening: webfetch fail-closed parsing, askCallback deniedDomains, and __proto__ ignoreViolations", async (t) => {

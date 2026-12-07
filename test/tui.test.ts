@@ -7,6 +7,8 @@ function createTuiHarness(opts: {
   directory?: string;
   toggleResult?: unknown;
   statusResult?: unknown;
+  checkUpdatesResult?: unknown;
+  selectResult?: string;
   throwOnCall?: boolean;
 } = {}) {
   let layerFactory: (() => any) | undefined;
@@ -14,6 +16,7 @@ function createTuiHarness(opts: {
   let unsubscribed = false;
   const toasts: any[] = [];
   const alerts: any[] = [];
+  const updatedPluginIds: string[] = [];
 
   const context = {
     location: { directory: opts.directory ?? "/workspace" },
@@ -33,6 +36,15 @@ function createTuiHarness(opts: {
               details: "Sandbox Configuration\n...",
             }
           );
+        },
+        checkUpdates: async () => {
+          if (opts.throwOnCall) throw new Error("rpc down");
+          return opts.checkUpdatesResult ?? { ok: true, updatesAvailable: 0 };
+        },
+        updatePlugin: async (input: { id: string }) => {
+          if (opts.throwOnCall) throw new Error("rpc down");
+          updatedPluginIds.push(input.id);
+          return { ok: true, message: `Updated ${input.id}` };
         },
         events: {
           on: (_name: string, cb: (event: any) => void) => {
@@ -55,6 +67,7 @@ function createTuiHarness(opts: {
       },
       dialog: {
         alert: async (alert: any) => alerts.push(alert),
+        select: async () => opts.selectResult,
       },
     },
   };
@@ -62,6 +75,7 @@ function createTuiHarness(opts: {
   return {
     toasts,
     alerts,
+    updatedPluginIds,
     getLayer: () => layerFactory?.(),
     emitNotify: (event: any) => notifyHandler?.(event),
     isUnsubscribed: () => unsubscribed,
@@ -142,4 +156,39 @@ test("tui plugin filters notify events by location and surfaces RPC errors as er
     data: { variant: "unknown", message: "fallback variant" },
   });
   assert.equal(h.toasts.at(-1).variant, "info");
+});
+
+test("tui plugin update-plugins command checks updates, prompts selection, and handles errors", async () => {
+  const upToDate = createTuiHarness({
+    statusResult: { selfUpdate: { updateAvailable: false }, companions: [] },
+  });
+  await upToDate.start();
+  await upToDate.getLayer().commands.find((c: any) => c.id === "sandbox.update-plugins").run();
+  assert.equal(upToDate.toasts.at(-1).variant, "info");
+  assert.match(upToDate.toasts.at(-1).message, /up to date/);
+
+  const outdated = createTuiHarness({
+    checkUpdatesResult: { ok: true, updatesAvailable: 1 },
+    statusResult: {
+      selfUpdate: {
+        id: "opencode-sandbox",
+        title: "opencode-sandbox",
+        installedVersion: "0.8.0",
+        latestVersion: "0.8.2",
+        updateAvailable: true,
+        packageName: "@bramvanoploo/opencode-sandbox",
+      },
+      companions: [],
+    },
+    selectResult: "opencode-sandbox",
+  });
+  await outdated.start();
+  await outdated.getLayer().commands.find((c: any) => c.id === "sandbox.update-plugins").run();
+  assert.deepEqual(outdated.updatedPluginIds, ["opencode-sandbox"]);
+
+  const failing = createTuiHarness({ throwOnCall: true });
+  await failing.start();
+  await failing.getLayer().commands.find((c: any) => c.id === "sandbox.update-plugins").run();
+  assert.equal(failing.toasts.at(-1).variant, "error");
+  assert.match(failing.toasts.at(-1).message, /Failed to update plugin/);
 });

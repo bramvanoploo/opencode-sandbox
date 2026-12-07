@@ -73,6 +73,25 @@ export type SandboxConfigFile = Omit<Partial<SandboxConfig>, "network" | "filesy
   filesystem?: Partial<FilesystemConfig>;
 };
 
+export const MANDATORY_SECURITY_DENY_WRITE: readonly string[] = [
+  ".opencode/sandbox.json",
+  ".opencode/leak-guard.json",
+  ".opencode/mcp-sandbox.json",
+  "opencode.json",
+  "opencode.jsonc",
+  ".opencode/opencode.json",
+  ".opencode/opencode.jsonc",
+  "~/.config/opencode/sandbox.json",
+  "~/.config/opencode/sandbox-audit.jsonl",
+  "~/.config/opencode/sandbox-audit.jsonl.1",
+  "~/.config/opencode/leak-guard.json",
+  "~/.config/opencode/leak-guard-audit.jsonl",
+  "~/.config/opencode/leak-guard-audit.jsonl.1",
+  "~/.config/opencode/mcp-sandbox.json",
+  "~/.config/opencode/opencode.json",
+  "~/.config/opencode/opencode.jsonc",
+];
+
 export const DEFAULT_CONFIG: SandboxConfig = {
   enabled: true,
   sandboxUserShell: true,
@@ -107,16 +126,7 @@ export const DEFAULT_CONFIG: SandboxConfig = {
       ".env.*",
       "*.pem",
       "*.key",
-      ".opencode/sandbox.json",
-      "opencode.json",
-      "opencode.jsonc",
-      ".opencode/opencode.json",
-      ".opencode/opencode.jsonc",
-      "~/.config/opencode/sandbox.json",
-      "~/.config/opencode/sandbox-audit.jsonl",
-      "~/.config/opencode/sandbox-audit.jsonl.1",
-      "~/.config/opencode/opencode.json",
-      "~/.config/opencode/opencode.jsonc",
+      ...MANDATORY_SECURITY_DENY_WRITE,
     ],
   },
 };
