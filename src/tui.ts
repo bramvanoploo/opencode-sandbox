@@ -1,5 +1,6 @@
 import { define as defineTuiPlugin } from "@opencode/plugin/tui/plugin";
 import type { ToastVariant } from "@opencode/plugin/tui/context";
+import type { CompanionPluginId } from "./companions.js";
 import { extractNotifyPayload, formatRpcError, isRecord, SandboxRpc } from "./rpc.js";
 
 function asToastVariant(value: unknown): ToastVariant {
@@ -48,15 +49,91 @@ export default defineTuiPlugin({
               const res = isRecord(raw) ? raw : {};
               const summary = typeof res.summary === "string" ? res.summary : "Sandbox";
               const details = typeof res.details === "string" ? res.details : "";
+              const companions = Array.isArray(res.companions)
+                ? (res.companions as Array<Record<string, unknown>>)
+                : [];
+              const companionLines =
+                companions.length > 0
+                  ? [
+                      "",
+                      "Companion Plugins:",
+                      ...companions.map((c) => {
+                        const state = c.failedError
+                          ? `FAILED (${String(c.failedError)})`
+                          : c.pendingRestart
+                            ? "installed (restart OpenCode)"
+                            : c.installed
+                              ? "installed"
+                              : "NOT INSTALLED — strongly recommended";
+                        return `- ${String(c.title)}: ${state}`;
+                      }),
+                    ]
+                  : [];
               await context.ui.dialog.alert({
                 title: summary,
-                message: details,
+                message: [details, ...companionLines].filter(Boolean).join("\n"),
               });
             } catch (error) {
               context.ui.toast.show({
                 variant: "error",
                 title: "Sandbox",
                 message: `Failed to read sandbox status: ${formatRpcError(error)}`,
+              });
+            }
+          },
+        },
+        {
+          id: "sandbox.install-companions",
+          title: "Install companion sandbox plugins",
+          description: "Strongly recommended: install opencode-mcp-sandbox and opencode-leak-guard",
+          group: "Sandbox",
+          palette: true,
+          run: async () => {
+            try {
+              const raw = await rpc.status({});
+              const res = isRecord(raw) ? raw : {};
+              const companions = Array.isArray(res.companions)
+                ? (res.companions as Array<{ id: string; title: string; packageName: string; recommendation: string; installed: boolean }>)
+                : [];
+              const missing = companions.filter((c) => !c.installed);
+              if (missing.length === 0) {
+                context.ui.toast.show({
+                  variant: "success",
+                  title: "Sandbox",
+                  message: "All companion plugins are already installed.",
+                });
+                return;
+              }
+              const choice = await context.ui.dialog.select<string>({
+                title: "Install Companion Plugins",
+                placeholder: "Choose a companion plugin to install",
+                options: [
+                  ...(missing.length > 1
+                    ? [
+                        {
+                          title: "Install both (opencode-mcp-sandbox + opencode-leak-guard)",
+                          value: "all",
+                          description:
+                            "Strongly recommended: adds MCP sandboxing and egress/secret leak protection.",
+                        },
+                      ]
+                    : []),
+                  ...missing.map((c) => ({
+                    title: `Install ${c.title} (${c.packageName})`,
+                    value: c.id,
+                    description: c.recommendation,
+                  })),
+                ],
+              });
+              if (!choice) return;
+              await rpc.installCompanion({
+                id: choice as CompanionPluginId | "all",
+              });
+            } catch (error) {
+              context.ui.toast.show({
+                variant: "error",
+                title: "Sandbox",
+                message: `Failed to install companion plugin: ${formatRpcError(error)}`,
               });
             }
           },

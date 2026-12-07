@@ -82,6 +82,7 @@ function createHarness(
     noReply?: boolean;
     platform?: NodeJS.Platform;
     createManager?: () => ISandboxManager;
+    installPlugin?: (packageName: string) => Promise<void>;
   } = {},
 ) {
   const { manager, state } = createMockManager();
@@ -255,6 +256,7 @@ function createHarness(
     createManager: options.createManager ?? (() => manager),
     platform: options.platform ?? "linux",
     nodeVersion: "24.0.0",
+    ...(options.installPlugin ? { installPlugin: options.installPlugin } : {}),
   });
 
   return {
@@ -1708,6 +1710,29 @@ test("createProjectConfig writes an empty project sandbox.json once and never ov
   assert.equal(second.path, configPath);
   assert.equal(readFileSync(configPath, "utf-8"), '{"enabled": true}\n');
   assert.equal((await h.rpcHandlers.get("status")!({})).projectConfigExists, true);
+});
+
+test("installCompanion RPC installs requested companion and emits notify", async (t) => {
+  const { projectDir } = setupTempEnv(t);
+  const installed: string[] = [];
+  const h = createHarness(projectDir, {
+    installPlugin: async (pkg) => {
+      installed.push(pkg);
+    },
+  });
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  const res = (await h.rpcHandlers.get("installCompanion")!({
+    id: "opencode-mcp-sandbox",
+  })) as { ok: boolean; message: string };
+  assert.equal(res.ok, true);
+  assert.deepEqual(installed, ["@bramvanoploo/opencode-mcp-sandbox"]);
+  assert.ok(
+    h.rpcEmits.some(
+      (e) => e.name === "notify" && e.data?.variant === "info" && e.data?.message === res.message,
+    ),
+  );
 });
 
 test("security hardening: webfetch fail-closed parsing, askCallback deniedDomains, and __proto__ ignoreViolations", async (t) => {

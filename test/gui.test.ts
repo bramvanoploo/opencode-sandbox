@@ -53,7 +53,12 @@ function loadGuiPlugin() {
     }
     if (request === "solid-js/web") {
       const createMockNode = (): any => {
-        const node: Record<string, any> = { style: {}, setAttribute: () => {} };
+        const node: Record<string, any> = {
+          style: { setProperty: () => {}, removeProperty: () => {} },
+          setAttribute: () => {},
+          removeAttribute: () => {},
+          addEventListener: () => {},
+        };
         Object.defineProperty(node, "firstChild", { get: () => createMockNode() });
         Object.defineProperty(node, "nextSibling", { get: () => createMockNode() });
         return node;
@@ -83,6 +88,8 @@ function loadGuiPlugin() {
           return { comp, props };
         },
         memo: (fn: () => unknown) => () => fn(),
+        delegateEvents: () => {},
+        addEventListener: () => {},
         setAttribute: () => {},
         effect: (fn: (prev: any) => any, init?: any) => fn(init ?? {}),
         style: () => {},
@@ -424,10 +431,9 @@ test("gui plugin registers ComposerPill, TitlebarItem, SettingsPage, Commands, a
   pillBefore.rows.find((r: any) => r.id === "settings").run();
   assert.deepEqual(h.openedSettings, ["opencode-sandbox"]);
 
-  // Open project & global sandbox.json rows route via ctx.links.open.
-  pillBefore.rows.find((r: any) => r.id === "open-project").run();
-  pillBefore.rows.find((r: any) => r.id === "open-global").run();
-  assert.equal(h.openedLinks.length, 2);
+  // Project & global sandbox.json rows are not shown in the composer pill menu.
+  assert.equal(pillBefore.rows.find((r: any) => r.id === "open-project"), undefined);
+  assert.equal(pillBefore.rows.find((r: any) => r.id === "open-global"), undefined);
 
   // Toggle via Command -> updates pill + titlebar without emitting a duplicate toast.
   const commands = h.getCommands();
@@ -440,7 +446,7 @@ test("gui plugin registers ComposerPill, TitlebarItem, SettingsPage, Commands, a
   const pillAfter = h.getComposerPill();
   assert.equal(pillAfter.icon, "plugin:lockOpen");
   assert.equal(pillAfter.tone, "danger");
-  assert.equal(pillAfter.label, "Sandbox off");
+  assert.equal(pillAfter.label, "Sandbox (off)");
   assert.equal(pillAfter.rows.find((r: any) => r.id === "status").detail, "Disabled");
   assert.equal(h.getTitlebarItem().icon, "plugin:lockOpen");
   assert.equal(h.toasts.length, 0);
@@ -595,65 +601,7 @@ test("gui plugin filters notify events, uses error icon, and surfaces RPC errors
   assert.ok(h.toasts.at(-1).description.includes("Failed to read sandbox status"));
 });
 
-test("gui plugin asks before creating a missing project sandbox.json", async () => {
-  const h = createGuiHarness({ directory: "/proj-a", projectConfigExists: false });
-  await h.start();
-
-  const openProjectRow = () =>
-    h.getComposerPill().rows.find((r: any) => r.id === "open-project");
-  // Solid compiles the dialog footer into a lazy getter and the harness only
-  // touches children, so force the footer to build and scope lookups to the
-  // components this dialog added (earlier dialogs have identical footers).
-  const openAskDialog = async () => {
-    const before = h.renderedComponents.length;
-    openProjectRow()!.run();
-    await new Promise((r) => setTimeout(r, 5));
-    void h.dialogs.at(-1)!.props.footer;
-    return h.renderedComponents.slice(before);
-  };
-  const buttonIn = (scope: any[], text: string) =>
-    scope.find(
-      (c) => typeof c.props?.onClick === "function" && c.props.children === text,
-    );
-
-  // Missing project config: the row asks instead of opening the file.
-  const first = await openAskDialog();
-  assert.equal(h.dialogs.length, 1);
-  assert.equal(h.openedLinks.length, 0);
-  assert.equal(h.dialogs[0].props.title, "Create project sandbox.json?");
-
-  // Cancel closes the dialog without creating or opening anything.
-  buttonIn(first, "Cancel")!.props.onClick();
-  await new Promise((r) => setTimeout(r, 5));
-  assert.equal(h.getClosedDialogs(), 1);
-  assert.equal(h.openedLinks.length, 0);
-  assert.equal(
-    h.rpcCalls.some((c) => c.method === "createProjectConfig"),
-    false,
-  );
-
-  // Create & open creates the config via RPC, closes the dialog, opens the file.
-  const second = await openAskDialog();
-  assert.equal(h.dialogs.length, 2);
-  const createButton = buttonIn(second, "Create & open");
-  assert.ok(createButton);
-  createButton.props.onClick();
-  await new Promise((r) => setTimeout(r, 5));
-  const createCall = h.rpcCalls.find((c) => c.method === "createProjectConfig");
-  assert.ok(createCall);
-  assert.deepEqual(createCall.options, { location: { directory: "/proj-a" } });
-  assert.equal(h.getClosedDialogs(), 2);
-  assert.equal(h.openedLinks.length, 1);
-  assert.equal(h.openedLinks[0].href, "/proj-a/.opencode/sandbox.json");
-
-  // With the config now existing, the row opens it directly.
-  openProjectRow()!.run();
-  await new Promise((r) => setTimeout(r, 5));
-  assert.equal(h.dialogs.length, 2);
-  assert.equal(h.openedLinks.length, 2);
-});
-
-test("gui plugin drops stale status and re-prompts after switching projects", async () => {
+test("gui plugin resets and refreshes status after switching projects", async () => {
   const h = createGuiHarness({
     directory: "/proj-a",
     projectConfigExists: true,
@@ -666,52 +614,13 @@ test("gui plugin drops stale status and re-prompts after switching projects", as
   h.rerunEffects();
   await new Promise((r) => setTimeout(r, 5));
 
-  // The reset status prompts for /proj-b instead of opening the old project's
-  // file from the previous project's state.
-  const openProjectRow = () =>
-    h.getComposerPill().rows.find((r: any) => r.id === "open-project");
-  openProjectRow()!.run();
-  assert.equal(h.dialogs.length, 1);
-  assert.equal(h.openedLinks.length, 0);
+  assert.equal(h.getComposerPill().label, "Sandbox (off)");
 
-  // Let the in-flight responses land: the stale /proj-a reply must be dropped
-  // and the /proj-b reply applied.
+  // Let the in-flight responses land: the /proj-b reply is applied.
   h.releaseStatus();
   await new Promise((r) => setTimeout(r, 5));
 
-  openProjectRow()!.run();
-  assert.equal(h.openedLinks.length, 1);
-  assert.equal(h.openedLinks[0].href, "/proj-b/.opencode/sandbox.json");
-  assert.equal(h.dialogs.length, 1);
-});
-
-test("gui plugin does not open the project config when creation fails", async () => {
-  const h = createGuiHarness({
-    directory: "/proj-a",
-    projectConfigExists: false,
-    failCreate: true,
-  });
-  await h.start();
-
-  const before = h.renderedComponents.length;
-  h.getComposerPill().rows.find((r: any) => r.id === "open-project")!.run();
-  await new Promise((r) => setTimeout(r, 5));
-  void h.dialogs.at(-1)!.props.footer;
-  const createButton = h.renderedComponents
-    .slice(before)
-    .find(
-      (c) => typeof c.props?.onClick === "function" && c.props.children === "Create & open",
-    );
-  assert.ok(createButton);
-  createButton.props.onClick();
-  await new Promise((r) => setTimeout(r, 5));
-
-  assert.ok(h.rpcCalls.some((c) => c.method === "createProjectConfig"));
-  // No file was written, so nothing opens; the server's error notify is the
-  // only feedback and the GUI must not duplicate it as a toast.
-  assert.equal(h.openedLinks.length, 0);
-  assert.equal(h.getClosedDialogs(), 1);
-  assert.equal(h.toasts.length, 0);
+  assert.equal(h.getComposerPill().label, "Sandbox");
 });
 
 test("gui plugin shows bubble and header button by default and hides them when disabled", async () => {

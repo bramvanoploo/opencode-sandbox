@@ -6,6 +6,14 @@ import type { Context as PluginContext } from "@opencode/plugin/promise/plugin";
 import type { RpcRegistration } from "@opencode/plugin/promise/rpc";
 
 import {
+  detectCompanionPlugins,
+  getOpenCodeConfigCandidates,
+  installCompanionPlugins,
+  type CompanionPluginId,
+  type LoadedPluginInfo,
+} from "./companions.js";
+
+import {
   DEFAULT_CONFIG,
   getConfigPaths,
   hasProjectIgnoredSetting,
@@ -46,6 +54,7 @@ export interface SandboxPluginDeps {
   createManager?: () => ISandboxManager;
   platform?: NodeJS.Platform;
   nodeVersion?: string;
+  installPlugin?: (packageName: string) => Promise<void>;
 }
 
 function isEnvNoSandbox(): boolean {
@@ -400,6 +409,25 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
         }
       })();
 
+      const getCompanionStatuses = async (paths = getConfigPaths(defaultCwd)) => {
+        let loadedPlugins: ReadonlyArray<LoadedPluginInfo> = [];
+        try {
+          const pluginApi = (ctx as unknown as {
+            plugin?: { list?: () => Promise<{ data?: ReadonlyArray<LoadedPluginInfo> }> };
+          }).plugin;
+          const listed = await pluginApi?.list?.();
+          if (Array.isArray(listed?.data)) loadedPlugins = listed.data;
+        } catch {
+          // Ignore plugin list errors.
+        }
+        return detectCompanionPlugins(
+          loadedPlugins,
+          getOpenCodeConfigCandidates(dirname(paths.globalPath), defaultCwd),
+        );
+      };
+
+      let installInFlight: Promise<{ ok: boolean; message: string }> | null = null;
+
       rpcRegistration = await ctx.rpc.register(SandboxRpc, {
         status: async () => {
           const config = getConfig();
@@ -432,6 +460,7 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
             })(),
             settings: toSettingsSnapshot(config),
             globalSettings: toSettingsSnapshot(globalOnlyConfig),
+            companions: await getCompanionStatuses(paths),
           };
         },
         clearLog: async () => {
@@ -592,6 +621,30 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
           const msg = "Created project sandbox.json.";
           await runtime.emitNotify("info", msg, "Sandbox");
           return { path: paths.projectPath, created: true, failed: false, message: msg };
+        },
+        installCompanion: async (input) => {
+          const data = isRecord(input) ? input : {};
+          if (typeof data.id !== "string" || !data.id) {
+            const result = { ok: false, message: "Missing companion plugin id." };
+            await runtime.emitNotify("error", result.message, "Sandbox");
+            return result;
+          }
+          const id = data.id as CompanionPluginId | "all";
+          const runInstall = async () => {
+            const statuses = await getCompanionStatuses();
+            const result = await installCompanionPlugins(id, statuses, deps.installPlugin);
+            await runtime.emitNotify(result.ok ? "info" : "error", result.message, "Sandbox");
+            return result;
+          };
+          const next = (installInFlight ? installInFlight.catch(() => undefined) : Promise.resolve()).then(
+            runInstall,
+          );
+          installInFlight = next;
+          try {
+            return await next;
+          } finally {
+            if (installInFlight === next) installInFlight = null;
+          }
         },
       });
 

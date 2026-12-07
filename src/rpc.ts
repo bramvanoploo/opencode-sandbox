@@ -1,8 +1,9 @@
 import { Rpc } from "@opencode/plugin/rpc";
 import type { PersistScope } from "./config.js";
 import type { AuditEntry } from "./audit-log.js";
+import type { CompanionPluginStatus } from "./companions.js";
 
-export type { AuditEntry, PersistScope };
+export type { AuditEntry, CompanionPluginStatus, PersistScope };
 
 export interface SandboxSettingsSnapshot {
   enabled: boolean;
@@ -46,6 +47,7 @@ export interface SandboxStatusPayload {
   logExists?: boolean;
   settings: SandboxSettingsSnapshot;
   globalSettings: SandboxSettingsSnapshot;
+  companions?: CompanionPluginStatus[];
 }
 
 export const DEFAULT_SETTINGS_SNAPSHOT: SandboxSettingsSnapshot = {
@@ -109,6 +111,36 @@ const SETTINGS_SNAPSHOT_SCHEMA = {
   additionalProperties: false,
 } as const;
 
+const COMPANION_STATUS_SCHEMA = {
+  type: "object",
+  properties: {
+    id: { type: "string", enum: ["opencode-mcp-sandbox", "opencode-leak-guard"] },
+    packageName: { type: "string" },
+    title: { type: "string" },
+    summary: { type: "string" },
+    recommendation: { type: "string" },
+    repoUrl: { type: "string" },
+    npmUrl: { type: "string" },
+    installed: { type: "boolean" },
+    active: { type: "boolean" },
+    pendingRestart: { type: "boolean" },
+    failedError: { type: "string" },
+  },
+  required: [
+    "id",
+    "packageName",
+    "title",
+    "summary",
+    "recommendation",
+    "repoUrl",
+    "npmUrl",
+    "installed",
+    "active",
+    "pendingRestart",
+  ],
+  additionalProperties: false,
+} as const;
+
 export const SandboxRpc = Rpc.define({
   id: "sandbox",
   methods: {
@@ -146,6 +178,7 @@ export const SandboxRpc = Rpc.define({
           logExists: { type: "boolean" },
           settings: SETTINGS_SNAPSHOT_SCHEMA,
           globalSettings: SETTINGS_SNAPSHOT_SCHEMA,
+          companions: { type: "array", items: COMPANION_STATUS_SCHEMA },
         },
         required: [
           "enabled",
@@ -247,6 +280,25 @@ export const SandboxRpc = Rpc.define({
           message: { type: "string" },
         },
         required: ["path", "created", "failed", "message"],
+        additionalProperties: false,
+      },
+    },
+    installCompanion: {
+      input: {
+        type: "object",
+        properties: {
+          id: { type: "string", enum: ["opencode-mcp-sandbox", "opencode-leak-guard", "all"] },
+        },
+        required: ["id"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          ok: { type: "boolean" },
+          message: { type: "string" },
+        },
+        required: ["ok", "message"],
         additionalProperties: false,
       },
     },

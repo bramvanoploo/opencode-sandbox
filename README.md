@@ -9,12 +9,13 @@ Sandboxes OpenCode like this:
 - **Shell (`shell` / `bash` and user shell)**: uses [`@bramvanoploo/sandbox-runtime`](https://www.npmjs.com/package/@bramvanoploo/sandbox-runtime) (`bubblewrap` on Linux, `sandbox-exec` on macOS) to restrict network domains/ports and filesystem access at the OS level.
 - **Activity Log**: records allowed, blocked, and OS-sandboxed actions with secret redaction to a bounded, rotating JSONL log (`~/.config/opencode/sandbox-audit.jsonl`), viewable in OpenCode Desktop (**Settings → Sandbox** / **Activity Log** dialog) and via `/sandbox-log`.
 
-## Companion Plugin
+## Companion Plugins
 
-`@bramvanoploo/opencode-sandbox` and [`@bramvanoploo/opencode-mcp-sandbox`](https://github.com/bramvanoploo/opencode-mcp-sandbox) ([npm](https://www.npmjs.com/package/@bramvanoploo/opencode-mcp-sandbox)) are **companion plugins** designed to be used together:
+`@bramvanoploo/opencode-sandbox` is designed to work alongside two strongly recommended **companion plugins** (which can also be installed directly from **Settings → Sandbox** in OpenCode Desktop or via `sandbox.install-companions` in the TUI):
 
 - **`@bramvanoploo/opencode-sandbox`** (this plugin) sandboxes OpenCode's built-in file tools (`read`, `write`, `edit`, `patch`, `glob`, `grep`, `list`, `cd`), `webfetch`, and `shell`/`bash` commands.
-- **[`@bramvanoploo/opencode-mcp-sandbox`](https://github.com/bramvanoploo/opencode-mcp-sandbox)** ([npm](https://www.npmjs.com/package/@bramvanoploo/opencode-mcp-sandbox)) sandboxes the **local MCP server processes** spawned by OpenCode — closing the gap that `opencode-sandbox` cannot intercept — while automatically skipping **remote** MCP servers (`http`/`sse`).
+- **[`@bramvanoploo/opencode-mcp-sandbox`](https://github.com/bramvanoploo/opencode-mcp-sandbox)** ([npm](https://www.npmjs.com/package/@bramvanoploo/opencode-mcp-sandbox)) sandboxes **local and remote MCP servers** — closing the gap that `opencode-sandbox` cannot intercept.
+- **[`@bramvanoploo/opencode-leak-guard`](https://github.com/bramvanoploo/opencode-leak-guard)** ([npm](https://www.npmjs.com/package/@bramvanoploo/opencode-leak-guard)) closes **websearch, webfetch redirect, remote Git reference, push, and outbound LLM secret leaks**.
 
 ## Prerequisites
 

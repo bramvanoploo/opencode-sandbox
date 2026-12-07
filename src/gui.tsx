@@ -8,7 +8,8 @@ import {
   type Context as GuiPluginContext,
   type IconName,
 } from "@opencode/plugin/gui";
-import { createEffect, createSignal, For } from "solid-js";
+import { createEffect, createSignal, For, type JSX } from "solid-js";
+import type { CompanionPluginId, CompanionPluginStatus } from "./companions.js";
 import {
   DEFAULT_SETTINGS_SNAPSHOT,
   extractNotifyPayload,
@@ -96,6 +97,7 @@ const DEFAULT_STATUS: SandboxStatusPayload = {
   logExists: false,
   settings: DEFAULT_SETTINGS_SNAPSHOT,
   globalSettings: DEFAULT_SETTINGS_SNAPSHOT,
+  companions: [],
 };
 
 function asToastVariant(value: unknown): "default" | "success" | "error" {
@@ -112,7 +114,7 @@ function notifyIcon(variant: unknown): IconName {
 
 function pillLabel(current: SandboxStatusPayload): string {
   const base = !current.enabled
-    ? "Sandbox off"
+    ? "Sandbox (off)"
     : current.readOnly
       ? "Read-only"
       : "Sandbox";
@@ -141,6 +143,150 @@ function summarizeAuditCounts(entries: AuditEntry[]) {
   return { all: entries.length, allowed, blocked, shell };
 }
 
+const STATUS_COLORS = {
+  safe: { color: "#3f8f5b", rgb: "63, 143, 91" },
+  caution: { color: "#c28a2b", rgb: "194, 138, 43" },
+  open: { color: "#d0605e", rgb: "185, 74, 72" },
+} as const;
+
+const ACTIVITY_OUTCOME_STYLES = {
+  blocked: {
+    bg: `rgba(${STATUS_COLORS.open.rgb}, 0.08)`,
+    border: `rgba(${STATUS_COLORS.open.rgb}, 0.25)`,
+    badge: STATUS_COLORS.open.color,
+  },
+  allowed: {
+    bg: `rgba(${STATUS_COLORS.safe.rgb}, 0.08)`,
+    border: `rgba(${STATUS_COLORS.safe.rgb}, 0.25)`,
+    badge: STATUS_COLORS.safe.color,
+  },
+} as const;
+
+const SEGMENT_TONES = {
+  safe: {
+    bg: `rgba(${STATUS_COLORS.safe.rgb}, 0.16)`,
+    border: `rgba(${STATUS_COLORS.safe.rgb}, 0.55)`,
+    color: STATUS_COLORS.safe.color,
+  },
+  caution: {
+    bg: `rgba(${STATUS_COLORS.caution.rgb}, 0.16)`,
+    border: `rgba(${STATUS_COLORS.caution.rgb}, 0.55)`,
+    color: STATUS_COLORS.caution.color,
+  },
+  open: {
+    bg: `rgba(${STATUS_COLORS.open.rgb}, 0.16)`,
+    border: `rgba(${STATUS_COLORS.open.rgb}, 0.55)`,
+    color: STATUS_COLORS.open.color,
+  },
+  neutral: { bg: "var(--surface-raised-base)", border: "var(--border-strong-base)", color: "inherit" },
+} as const;
+
+type SegmentTone = keyof typeof SEGMENT_TONES;
+
+function SegmentedControl<T extends string>(props: {
+  value: T;
+  disabled?: boolean;
+  options: readonly { value: T; label: string; tone?: SegmentTone }[];
+  onChange: (value: T) => void;
+}) {
+  return (
+    <div
+      style={{
+        display: "inline-flex",
+        gap: "4px",
+        padding: "2px",
+        "border-radius": "8px",
+        border: "1px solid var(--border-weak-base)",
+        background: "var(--surface-base)",
+      }}
+    >
+      <For each={props.options}>
+        {(opt) => {
+          const active = () => props.value === opt.value;
+          const t = SEGMENT_TONES[opt.tone ?? "neutral"];
+          return (
+            <button
+              type="button"
+              disabled={props.disabled}
+              onClick={() => {
+                if (!active()) props.onChange(opt.value);
+              }}
+              style={{
+                padding: "4px 10px",
+                "border-radius": "6px",
+                "font-size": "12px",
+                border: active() ? `1px solid ${t.border}` : "1px solid transparent",
+                background: active() ? t.bg : "transparent",
+                color: active() ? t.color : "inherit",
+                opacity: active() ? 1 : 0.75,
+                "font-weight": active() ? 600 : 400,
+                cursor: props.disabled ? "default" : "pointer",
+              }}
+            >
+              {opt.label}
+            </button>
+          );
+        }}
+      </For>
+    </div>
+  );
+}
+
+function SettingsCard(props: {
+  border?: string;
+  background?: string;
+  children?: JSX.Element;
+}) {
+  return (
+    <div
+      style={{
+        border: props.border ?? "1px solid var(--border-weak-base)",
+        ...(props.background ? { background: props.background } : {}),
+        "border-radius": "10px",
+        padding: "14px",
+        display: "flex",
+        "flex-direction": "column",
+        gap: "10px",
+      }}
+    >
+      {props.children}
+    </div>
+  );
+}
+
+function SettingRow(props: {
+  id?: string;
+  title: string;
+  description?: string;
+  children?: unknown;
+}) {
+  return (
+    <div
+      id={props.id}
+      style={{
+        display: "flex",
+        "justify-content": "space-between",
+        "align-items": "center",
+        "font-size": "13px",
+        gap: "12px",
+        "flex-wrap": "wrap",
+      }}
+    >
+      <div style={{ flex: "1 1 240px" }}>
+        <div>{props.title}</div>
+        {props.description ? (
+          <div style={{ "font-size": "12px", opacity: 0.75 }}>{props.description}</div>
+        ) : null}
+      </div>
+      {props.children !== undefined ? (
+        <div style={{ display: "flex", "align-items": "center", gap: "8px", "flex-wrap": "wrap" }}>
+          {props.children as never}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function SettingsSwitchRow(props: {
   ui: GuiPluginContext["ui"];
   id?: string;
@@ -152,7 +298,7 @@ function SettingsSwitchRow(props: {
   onChange: (checked: boolean) => void;
 }) {
   return (
-    <props.ui.SettingsRow id={props.id} title={props.title} description={props.description}>
+    <SettingRow id={props.id} title={props.title} description={props.description}>
       <props.ui.Switch
         label={props.label ?? props.title}
         hideLabel
@@ -160,7 +306,7 @@ function SettingsSwitchRow(props: {
         disabled={props.disabled}
         onChange={props.onChange}
       />
-    </props.ui.SettingsRow>
+    </SettingRow>
   );
 }
 
@@ -191,7 +337,7 @@ function PolicyListEditorView(props: {
     }
   };
   return (
-    <props.ui.SettingsRow title={props.title} description={props.description}>
+    <SettingRow title={props.title} description={props.description}>
       <div
         style={{
           display: "flex",
@@ -210,8 +356,8 @@ function PolicyListEditorView(props: {
             "flex-direction": "column",
             gap: "2px",
             padding: "6px 8px",
-            background: "rgba(128, 128, 128, 0.05)",
-            border: "1px solid var(--border-weak-base, rgba(128,128,128,0.22))",
+            background: "var(--surface-base)",
+            border: "1px solid var(--border-weak-base)",
             "border-radius": "6px",
             "box-sizing": "border-box",
           }}
@@ -286,7 +432,7 @@ function PolicyListEditorView(props: {
           </props.ui.Button>
         </div>
       </div>
-    </props.ui.SettingsRow>
+    </SettingRow>
   );
 }
 
@@ -332,36 +478,16 @@ function ActivityLogViewerView(props: {
           gap: "8px",
         }}
       >
-        <div style={{ display: "flex", gap: "6px", "flex-wrap": "wrap" }}>
-          <props.ui.Button
-            variant={logFilter() === "all" ? "contrast" : "neutral"}
-            size="small"
-            onClick={() => setLogFilter("all")}
-          >
-            {`All (${counts().all})`}
-          </props.ui.Button>
-          <props.ui.Button
-            variant={logFilter() === "allowed" ? "contrast" : "neutral"}
-            size="small"
-            onClick={() => setLogFilter("allowed")}
-          >
-            {`Allowed (${counts().allowed})`}
-          </props.ui.Button>
-          <props.ui.Button
-            variant={logFilter() === "blocked" ? "contrast" : "neutral"}
-            size="small"
-            onClick={() => setLogFilter("blocked")}
-          >
-            {`Blocked (${counts().blocked})`}
-          </props.ui.Button>
-          <props.ui.Button
-            variant={logFilter() === "shell" ? "contrast" : "neutral"}
-            size="small"
-            onClick={() => setLogFilter("shell")}
-          >
-            {`Shell (${counts().shell})`}
-          </props.ui.Button>
-        </div>
+        <SegmentedControl
+          value={logFilter()}
+          options={[
+            { value: "all", label: `All (${counts().all})` },
+            { value: "allowed", label: `Allowed (${counts().allowed})`, tone: "safe" },
+            { value: "blocked", label: `Blocked (${counts().blocked})`, tone: "open" },
+            { value: "shell", label: `Shell (${counts().shell})`, tone: "caution" },
+          ]}
+          onChange={setLogFilter}
+        />
         <div style={{ display: "flex", gap: "6px", "align-items": "center" }}>
           {props.showRefresh ? (
             <props.ui.Button
@@ -422,54 +548,39 @@ function ActivityLogViewerView(props: {
       ) : null}
       <div
         style={{
-          "max-height": "340px",
-          "overflow-y": "auto",
+          height: "220px",
+          overflow: "auto",
           display: "flex",
           "flex-direction": "column",
           gap: "4px",
-          padding: "8px",
-          background: "rgba(128, 128, 128, 0.05)",
-          border: "1px solid var(--border-weak-base, rgba(128,128,128,0.22))",
-          "border-radius": "6px",
+          "font-family": props.monoFont,
+          "font-size": "11px",
         }}
       >
         {filteredLog().length === 0 ? (
-          <div style={{ opacity: "0.6", "font-size": "12px", padding: "4px 0" }}>
+          <div style={{ opacity: "0.65" }}>
             No matching sandbox log entries.
           </div>
         ) : (
           <For each={filteredLog()}>
             {(entry) => {
               const allowed = isAllowedAction(entry.action);
+              const outStyle = allowed ? ACTIVITY_OUTCOME_STYLES.allowed : ACTIVITY_OUTCOME_STYLES.blocked;
               return (
                 <div
                   style={{
-                    display: "flex",
-                    "align-items": "baseline",
-                    gap: "8px",
-                    "font-family": props.monoFont,
-                    "font-size": "12px",
-                    padding: "3px 4px",
-                    "border-bottom": "1px solid rgba(128,128,128,0.12)",
+                    padding: "4px 8px",
+                    "border-radius": "6px",
+                    background: outStyle.bg,
+                    border: `1px solid ${outStyle.border}`,
+                    "border-left": `3px solid ${outStyle.badge}`,
                   }}
                 >
-                  <span style={{ opacity: "0.6", "flex-shrink": "0" }}>
+                  <span style={{ opacity: "0.7" }}>
                     {new Date(entry.timestamp).toLocaleTimeString()}
-                  </span>
-                  <span
-                    style={{
-                      color: allowed ? "#3f8f5b" : "#b94a48",
-                      "font-weight": "600",
-                      "flex-shrink": "0",
-                    }}
-                  >
-                    {entry.action}
-                  </span>
-                  <span style={{ opacity: "0.75", "flex-shrink": "0" }}>{entry.kind}</span>
-                  <span style={{ "word-break": "break-all", flex: "1" }}>{entry.target}</span>
-                  {entry.detail ? (
-                    <span style={{ opacity: "0.65", "flex-shrink": "0" }}>{entry.detail}</span>
-                  ) : null}
+                  </span>{" "}
+                  <strong style={{ color: outStyle.badge }}>[{entry.action}]</strong>{" "}
+                  <span>{entry.kind}: {entry.target}{entry.detail ? ` — ${entry.detail}` : ""}</span>
                 </div>
               );
             }}
@@ -753,71 +864,14 @@ export default Plugin.define({
 
     const openGlobalConfig = () => openGlobalConfigPath(status().globalPath, ctx);
 
-    const openProjectConfig = () => {
-      const current = status();
-      const session = ctx.sessions.current();
-      const href =
-        current.projectPath ||
-        (session?.directory
-          ? `${session.directory}/.opencode/sandbox.json`
-          : "");
-      if (!href) return;
-      const open = () => ctx.links.open({ href, session, exact: true });
-      if (current.projectConfigExists) {
-        open();
-        return;
-      }
-      ctx.dialogs.open((dialog) => (
-        <ctx.ui.Dialog
-          title="Create project sandbox.json?"
-          description="This project has no sandbox.json yet. Create an empty one?"
-          footer={
-            <div style={{ display: "flex", gap: "8px", "flex-wrap": "wrap" }}>
-              <ctx.ui.Button
-                variant="contrast"
-                disabled={busy()}
-                onClick={() => {
-                  void runAction("create project sandbox.json", async () => {
-                    const raw = await ctx.client
-                      .rpc(SandboxRpc)
-                      .createProjectConfig({}, rpcOptions());
-                    if (ctx.signal.aborted) return;
-                    const res = isRecord(raw) ? raw : {};
-                    dialog.close();
-                    // A failed write leaves no file to open; the server's
-                    // error notify already surfaced the failure as a toast.
-                    if (res.failed !== true) open();
-                    await refreshStatus();
-                    if (res.created === false && res.failed !== true) {
-                      ctx.toast.show({
-                        title: "Sandbox",
-                        description:
-                          typeof res.message === "string"
-                            ? res.message
-                            : "Project sandbox.json already exists.",
-                      });
-                    }
-                  });
-                }}
-              >
-                Create & open
-              </ctx.ui.Button>
-              <ctx.ui.Button variant="ghost" onClick={dialog.close}>
-                Cancel
-              </ctx.ui.Button>
-            </div>
-          }
-        >
-          <div style={{ display: "flex", "flex-direction": "column", gap: "12px" }}>
-            <div>
-              An empty config keeps sandbox settings for this project only;
-              every setting falls back to its default until you change it.
-            </div>
-            <pre style={preStyle}>{href}</pre>
-          </div>
-        </ctx.ui.Dialog>
-      ));
-    };
+    const companions = (): CompanionPluginStatus[] => status().companions ?? [];
+    const missingCompanions = () => companions().filter((c) => !c.installed);
+
+    const installCompanion = (id: CompanionPluginId | "all", label: string) =>
+      runAction(label, async () => {
+        await ctx.client.rpc(SandboxRpc).installCompanion({ id }, rpcOptions());
+        await refreshStatus();
+      });
 
     const PolicyListEditor = (props: {
       title: string;
@@ -973,24 +1027,32 @@ export default Plugin.define({
 
     ctx.add(ComposerPill, {
       id: "sandbox",
-      show: (input) => {
+      show: () => {
         const current = status();
         if (current.settings.showBubble === false) return undefined;
-        const session = input.session;
-        const projectHref =
-          current.projectPath ||
-          (session?.directory ? `${session.directory}/.opencode/sandbox.json` : "");
+        const missing = (current.companions ?? []).filter((c) => !c.installed);
         return {
-          icon: current.enabled ? "lock" : ctx.icons.lockOpen,
-          tone: current.enabled ? "success" : "danger",
+          icon: current.enabled ? ("lock" as const) : ctx.icons.lockOpen,
+          tone: current.enabled ? ("success" as const) : ("danger" as const),
           label: pillLabel(current),
           title: current.summary || pillLabel(current),
           rows: [
+            ...(missing.length > 0
+              ? [
+                  {
+                    id: "companions-missing",
+                    label: `Install ${missing.map((c) => c.title).join(" & ")}`,
+                    icon: "warning" as const,
+                    tone: "warning" as const,
+                    run: () => ctx.layout.settings(ctx.id),
+                  },
+                ]
+              : []),
             {
               id: "toggle",
               label: toggleLabel(current.enabled),
-              icon: current.enabled ? "warning" : "lock",
-              tone: current.enabled ? "warning" : "success",
+              icon: current.enabled ? ("warning" as const) : ("lock" as const),
+              tone: current.enabled ? ("warning" as const) : ("success" as const),
               run: () => void toggleSandbox(),
             },
             ...(current.enabled
@@ -1018,43 +1080,23 @@ export default Plugin.define({
             {
               id: "status",
               label: "View rules & status",
-              icon: "info",
+              icon: "info" as const,
               detail: pillDetail(current),
               run: () => openStatusDialog("overview"),
             },
             {
               id: "log",
               label: "View activity log",
-              icon: "file-document",
+              icon: "file-document" as const,
               detail: `${current.auditLog.length} entries`,
               run: () => openStatusDialog("log"),
             },
             {
               id: "settings",
               label: "Sandbox settings...",
-              icon: "settings-gear",
+              icon: "settings-gear" as const,
               run: () => ctx.layout.settings(ctx.id),
             },
-            ...(projectHref
-              ? [
-                  {
-                    id: "open-project",
-                    label: "Open project sandbox.json",
-                    icon: "file-document" as const,
-                    run: () => openProjectConfig(),
-                  },
-                ]
-              : []),
-            ...(current.globalConfigExists && current.globalPath
-              ? [
-                  {
-                    id: "open-global",
-                    label: "Open global sandbox.json",
-                    icon: "file-document" as const,
-                    run: () => ctx.links.open({ href: current.globalPath, session, exact: true }),
-                  },
-                ]
-              : []),
           ],
         };
       },
@@ -1077,6 +1119,8 @@ export default Plugin.define({
       };
     });
 
+    const [logsExpanded, setLogsExpanded] = createSignal(false);
+
     ctx.add(SettingsPage, {
       id: ctx.id,
       title: "Sandbox",
@@ -1089,11 +1133,15 @@ export default Plugin.define({
         { id: "show-header-button", title: "Show header toggle button", description: "Show the Sandbox toggle button in the window header" },
       ],
       render: () => (
-        <ctx.ui.SettingsLayout
-          title="Sandbox"
-          description="OS-level sandboxing and native permission controls for OpenCode."
-        >
-          <ctx.ui.SettingsSection title="Runtime">
+        <div style={{ display: "flex", "flex-direction": "column", gap: "16px", padding: "12px 0" }}>
+          {/* Runtime */}
+          <SettingsCard>
+            <div>
+              <div style={{ "font-weight": 600, "font-size": "14px" }}>Sandbox</div>
+              <div style={{ "font-size": "12px", opacity: 0.75 }}>
+                OS-level sandboxing and native permission controls for OpenCode.
+              </div>
+            </div>
             <SettingsSwitchRow
               ui={ctx.ui}
               id="enabled"
@@ -1125,7 +1173,7 @@ export default Plugin.define({
                   disabled={busy()}
                   onChange={(checked) => void updateSettings({ sandboxUserShell: checked })}
                 />
-                <ctx.ui.SettingsRow
+                <SettingRow
                   id="persist"
                   title="Persist Allow always to"
                   description="Target configuration layer updated when you choose Allow always."
@@ -1144,7 +1192,7 @@ export default Plugin.define({
                       }
                     }}
                   />
-                </ctx.ui.SettingsRow>
+                </SettingRow>
               </>
             ) : null}
             <SettingsSwitchRow
@@ -1165,10 +1213,140 @@ export default Plugin.define({
               disabled={busy()}
               onChange={(checked) => void updateSettings({ showHeaderButton: checked })}
             />
-          </ctx.ui.SettingsSection>
+          </SettingsCard>
+
+          {/* Companion Sandboxes */}
+          {companions().length > 0 ? (
+            <SettingsCard
+              border={
+                missingCompanions().length > 0
+                  ? `1px solid rgba(${STATUS_COLORS.caution.rgb}, 0.45)`
+                  : undefined
+              }
+              background={
+                missingCompanions().length > 0
+                  ? `rgba(${STATUS_COLORS.caution.rgb}, 0.06)`
+                  : undefined
+              }
+            >
+              <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "12px", "flex-wrap": "wrap" }}>
+                <div>
+                  <div style={{ "font-weight": 600, "font-size": "14px" }}>
+                    Companion Sandbox Plugins
+                  </div>
+                  <div style={{ "font-size": "12px", opacity: 0.85, "margin-top": "2px" }}>
+                    {missingCompanions().length > 0 ? (
+                      <>
+                        <strong>Strongly recommended:</strong>{" "}
+                        opencode-sandbox isolates built-in file, shell, and webfetch tools, but it does not sandbox MCP server processes or block websearch, redirect, and LLM secret leaks. Install these companion plugins for full control over what the agent and its tools can and cannot do.
+                      </>
+                    ) : (
+                      "Both companion plugins are installed alongside opencode-sandbox."
+                    )}
+                  </div>
+                </div>
+                {missingCompanions().length > 1 ? (
+                  <ctx.ui.Button
+                    variant="contrast"
+                    size="small"
+                    disabled={busy()}
+                    onClick={() => void installCompanion("all", "install companion plugins")}
+                  >
+                    Install Both
+                  </ctx.ui.Button>
+                ) : null}
+              </div>
+              <div style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
+                <For each={companions()}>
+                  {(comp) => {
+                    const badge = comp.failedError
+                      ? { label: "Failed", tone: STATUS_COLORS.open }
+                      : comp.pendingRestart
+                        ? { label: "Restart OpenCode", tone: STATUS_COLORS.caution }
+                        : comp.installed
+                          ? { label: "Installed", tone: STATUS_COLORS.safe }
+                          : { label: "Not installed", tone: STATUS_COLORS.caution };
+                    return (
+                      <div
+                        style={{
+                          display: "flex",
+                          "justify-content": "space-between",
+                          "align-items": "center",
+                          gap: "12px",
+                          padding: "10px",
+                          "border-radius": "8px",
+                          border: "1px solid var(--border-weak-base)",
+                          background: "var(--surface-base)",
+                          "flex-wrap": "wrap",
+                        }}
+                      >
+                        <div style={{ flex: "1 1 260px" }}>
+                          <div style={{ display: "flex", "align-items": "center", gap: "8px", "flex-wrap": "wrap" }}>
+                            <strong style={{ "font-size": "13px" }}>{comp.title}</strong>
+                            <span
+                              style={{
+                                "font-size": "11px",
+                                padding: "2px 7px",
+                                "border-radius": "999px",
+                                color: badge.tone.color,
+                                background: `rgba(${badge.tone.rgb}, 0.14)`,
+                                border: `1px solid rgba(${badge.tone.rgb}, 0.35)`,
+                                "font-weight": 600,
+                              }}
+                            >
+                              {badge.label}
+                            </span>
+                          </div>
+                          <div style={{ "font-size": "12px", opacity: 0.8, "margin-top": "3px" }}>
+                            {comp.installed ? comp.summary : comp.recommendation}
+                          </div>
+                          {comp.failedError ? (
+                            <div style={{ "font-size": "11px", color: STATUS_COLORS.open.color, "margin-top": "3px" }}>
+                              {comp.failedError}
+                            </div>
+                          ) : null}
+                        </div>
+                        <div style={{ display: "flex", gap: "6px", "align-items": "center" }}>
+                          <ctx.ui.Button
+                            variant="neutral"
+                            size="small"
+                            icon="github"
+                            onClick={() => void ctx.system.openExternal(comp.repoUrl)}
+                          >
+                            GitHub
+                          </ctx.ui.Button>
+                          <ctx.ui.Button
+                            variant="neutral"
+                            size="small"
+                            icon="cube"
+                            onClick={() => void ctx.system.openExternal(comp.npmUrl)}
+                          >
+                            npm
+                          </ctx.ui.Button>
+                          {!comp.installed ? (
+                            <ctx.ui.Button
+                              variant="contrast"
+                              size="small"
+                              disabled={busy()}
+                              onClick={() => void installCompanion(comp.id, `install ${comp.title}`)}
+                            >
+                              Install {comp.title}
+                            </ctx.ui.Button>
+                          ) : null}
+                        </div>
+                      </div>
+                    );
+                  }}
+                </For>
+              </div>
+            </SettingsCard>
+          ) : null}
+
           {activeSettings().enabled ? (
             <>
-              <ctx.ui.SettingsSection title="Network Policies">
+              {/* Network Policies */}
+              <SettingsCard>
+                <div style={{ "font-weight": 600, "font-size": "14px" }}>Network Policies</div>
                 <SettingsSwitchRow
                   ui={ctx.ui}
                   title="Enable network sandbox"
@@ -1253,8 +1431,11 @@ export default Plugin.define({
                   disabled={busy()}
                   onChange={(checked) => void updateSettings({ allowSSHAgentSocket: checked })}
                 />
-              </ctx.ui.SettingsSection>
-              <ctx.ui.SettingsSection title="Filesystem Policies">
+              </SettingsCard>
+
+              {/* Filesystem Policies */}
+              <SettingsCard>
+                <div style={{ "font-weight": 600, "font-size": "14px" }}>Filesystem Policies</div>
                 <SettingsSwitchRow
                   ui={ctx.ui}
                   title="Enable filesystem sandbox"
@@ -1303,10 +1484,13 @@ export default Plugin.define({
                   disabled={busy()}
                   onChange={(checked) => void updateSettings({ denyMandatoryCwdFiles: checked })}
                 />
-              </ctx.ui.SettingsSection>
+              </SettingsCard>
             </>
           ) : null}
-          <ctx.ui.SettingsSection title="Advanced & Config Files">
+
+          {/* Advanced & Config Files */}
+          <SettingsCard>
+            <div style={{ "font-weight": 600, "font-size": "14px" }}>Advanced & Config Files</div>
             {activeSettings().enabled ? (
               <>
                 <PolicyListEditor
@@ -1335,7 +1519,7 @@ export default Plugin.define({
               disabled={busy()}
               onChange={(checked) => void updateSettings({ loadProjectConfig: checked })}
             />
-            <ctx.ui.SettingsRow
+            <SettingRow
               title="Global configuration"
               description={status().globalPath || "~/.config/opencode/sandbox.json"}
             >
@@ -1347,15 +1531,37 @@ export default Plugin.define({
                   Open global
                 </ctx.ui.Button>
               ) : null}
-            </ctx.ui.SettingsRow>
-          </ctx.ui.SettingsSection>
+            </SettingRow>
+          </SettingsCard>
+
+          {/* Activity Log */}
           {status().logExists ? (
-            <ctx.ui.SettingsSection title="Activity Log">
-              <div style={{ padding: "16px", width: "100%", "box-sizing": "border-box" }}>
-                <ActivityLogViewer showRefresh />
-              </div>
-            </ctx.ui.SettingsSection>
+            <SettingsCard>
+              <button
+                type="button"
+                onClick={() => setLogsExpanded((v) => !v)}
+                style={{
+                  display: "flex",
+                  "align-items": "center",
+                  gap: "8px",
+                  background: "transparent",
+                  border: "none",
+                  padding: 0,
+                  color: "inherit",
+                  "font-weight": 600,
+                  "font-size": "14px",
+                  cursor: "pointer",
+                  "text-align": "left",
+                }}
+              >
+                <span style={{ "font-size": "12px", opacity: 0.75 }}>{logsExpanded() ? "▾" : "▸"}</span>
+                <span>Activity Log ({status().auditLog.length})</span>
+              </button>
+              {logsExpanded() ? <ActivityLogViewer showRefresh /> : null}
+            </SettingsCard>
           ) : null}
+
+          {/* Links */}
           <ctx.ui.SettingsSection title="Links">
             <For each={SANDBOX_LINKS}>
               {(link) => (
@@ -1371,7 +1577,7 @@ export default Plugin.define({
               )}
             </For>
           </ctx.ui.SettingsSection>
-        </ctx.ui.SettingsLayout>
+        </div>
       ),
     });
 
