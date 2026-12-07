@@ -135,4 +135,11 @@ test("tui plugin filters notify events by location and surfaces RPC errors as er
     data: { variant: "info", message: "all good" },
   });
   assert.equal(h.toasts.at(-1).variant, "info");
+
+  // Unknown variant falls back to info toast.
+  h.emitNotify({
+    location: { directory: "/project-a" },
+    data: { variant: "unknown", message: "fallback variant" },
+  });
+  assert.equal(h.toasts.at(-1).variant, "info");
 });

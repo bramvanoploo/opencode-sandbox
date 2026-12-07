@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { createSandboxManager, type ISandboxManager } from "@carderne/sandbox-runtime";
+import { createSandboxManager, type ISandboxManager } from "@bramvanoploo/sandbox-runtime";
 import { Plugin } from "@opencode/plugin";
 import type { Context as PluginContext } from "@opencode/plugin/promise/plugin";
 import type { RpcRegistration } from "@opencode/plugin/promise/rpc";
@@ -31,7 +31,7 @@ import {
   type SandboxHooksRuntime,
 } from "./hooks.js";
 import { PermissionCoordinator } from "./permissions.js";
-import { canonicalizePath, domainIsAllowed, findMalformedGlobPatterns } from "./policy.js";
+import { canonicalizePath, findMalformedGlobPatterns } from "./policy.js";
 import { isRecord, SandboxRpc } from "./rpc.js";
 import {
   clearSessionAllowances,
@@ -70,6 +70,8 @@ function toSettingsSnapshot(config: SandboxConfig) {
     enabled: config.enabled ?? true,
     sandboxUserShell: config.sandboxUserShell ?? true,
     enableAccessRequestTool: config.enableAccessRequestTool ?? false,
+    showBubble: config.showBubble !== false,
+    showHeaderButton: config.showHeaderButton !== false,
     loadProjectConfig: config.loadProjectConfig ?? true,
     persistAlwaysTo: config.persistAlwaysTo ?? "session",
     networkDisabled: config.network?.disabled === true,
@@ -87,9 +89,14 @@ function toSettingsSnapshot(config: SandboxConfig) {
     denyRead: config.filesystem?.denyRead ?? [],
     allowWrite: config.filesystem?.allowWrite ?? [],
     denyWrite: config.filesystem?.denyWrite ?? [],
-    ignoreViolations: Object.entries(config.ignoreViolations ?? {}).map(
-      ([cmd, paths]) => `${cmd}: ${(paths ?? []).join(", ")}`,
-    ),
+    ignoreViolations: Object.entries(config.ignoreViolations ?? {}).map(([cmd, paths]) => {
+      const list = Array.isArray(paths)
+        ? paths.join(", ")
+        : typeof paths === "string"
+          ? paths
+          : "";
+      return `${cmd}: ${list}`;
+    }),
   };
 }
 
@@ -108,6 +115,7 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
       let readOnlyMode = false;
       let lifecycleEpoch = 0;
       let enableInFlight: Promise<{ ok: boolean; message: string }> | undefined;
+      let disableInFlight: Promise<{ ok: boolean; message: string }> | undefined;
       const allowances: SessionAllowances = { domains: [], readPaths: [], writePaths: [] };
       const pendingToolShellQueue: Array<{ id: string; cwd: string; command: string }> = [];
       const sessionCwds = new Map<string, string>();
@@ -155,6 +163,7 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
       const runtime: SandboxHooksRuntime = {
         permissions,
         sandboxManager,
+        platform,
         nodeVersion,
         sessionCwds,
         pendingToolShellQueue,
@@ -165,13 +174,14 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
         getSessionCwd,
         consumePendingToolShell(cwd, command) {
           const canonicalCwd = canonicalizePath(cwd, defaultCwd);
-          const idx = pendingToolShellQueue.findIndex(
-            (entry) =>
-              entry.command === command && (entry.cwd === cwd || entry.cwd === canonicalCwd),
+          // Keep the marker in pendingToolShellQueue until execute.after's
+          // dropQueuedToolShells removes it, so a colliding user shell cannot
+          // consume the marker and cause an AI shell to run unsandboxed.
+          const entry = pendingToolShellQueue.find(
+            (item) =>
+              item.command === command && (item.cwd === cwd || item.cwd === canonicalCwd),
           );
-          if (idx === -1) return false;
-          pendingToolShellQueue.splice(idx, 1);
-          return true;
+          return entry?.id;
         },
         async emitNotify(variant: NotifyVariant, message: string, title?: string) {
           try {
@@ -185,7 +195,7 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
           }
         },
         enableSandbox(setProxyEnvironment) {
-          if (sandboxEnabled) {
+          if (sandboxEnabled && !disableInFlight) {
             return Promise.resolve({ ok: false, message: "Sandbox is already enabled" });
           }
           if (enableInFlight) {
@@ -194,6 +204,12 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
 
           const epoch = ++lifecycleEpoch;
           enableInFlight = (async () => {
+            if (disableInFlight) {
+              await disableInFlight.catch(() => {});
+              if (epoch !== lifecycleEpoch || sandboxEnabled) {
+                return { ok: false, message: "Sandbox enable aborted" };
+              }
+            }
             const config = getConfig();
             if (!supportsSandboxPlatform(platform)) {
               const msg = `Sandbox not supported on ${platform}`;
@@ -215,30 +231,17 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
                 },
                 async ({ host, port }) => {
                   const latest = getConfig();
-                  const ports = latest.network?.allowedPorts ?? [];
-                  const target = `${host}:${port ?? "unknown"}`;
-                  if (ports.length > 0 && (port === undefined || !ports.includes(port))) {
-                    permissions.recordDeniedNetwork(
-                      target,
-                      `port ${port ?? "unknown"} not in allowedPorts`,
-                    );
+                  const outcome = permissions.evaluateDomainAccess(host, port, latest);
+                  if (outcome.decision === "deny") {
+                    permissions.recordDeniedNetwork(`${host}:${port ?? "unknown"}`, outcome.detail);
                     return false;
                   }
-                  if (domainIsAllowed(host, latest.network?.deniedDomains ?? [])) {
-                    permissions.recordDeniedNetwork(target, "deniedDomains");
+                  if (outcome.decision === "prompt") {
+                    permissions.recordDeniedNetwork(`${host}:${port ?? "unknown"}`, "domain not allowed");
                     return false;
                   }
-                  const effective = permissions.effectiveAllowances(latest);
-                  const allowed = domainIsAllowed(host, effective.domains);
-                  if (!allowed) {
-                    permissions.recordDeniedNetwork(target, "domain not allowed");
-                  } else {
-                    permissions.recordAllowedNetwork(
-                      target,
-                      ports.length > 0 ? "allowedPorts" : "allowedDomains",
-                    );
-                  }
-                  return allowed;
+                  permissions.recordAllowedNetwork(`${host}:${port ?? "unknown"}`, outcome.detail);
+                  return true;
                 },
               );
               if (epoch !== lifecycleEpoch) {
@@ -288,22 +291,28 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
 
           return enableInFlight;
         },
-        async disableSandbox() {
+        disableSandbox() {
+          if (disableInFlight) return disableInFlight;
           if (!sandboxEnabled && !enableInFlight) {
-            return { ok: false, message: "Sandbox is already disabled" };
+            return Promise.resolve({ ok: false, message: "Sandbox is already disabled" });
           }
           lifecycleEpoch++;
-          if (enableInFlight) {
-            await enableInFlight.catch(() => {});
-          }
-          sandboxEnabled = false;
-          permissions.cancelPendingPrompts();
-          await resetSandboxManager(sandboxManager, sandboxInitialized);
-          sandboxInitialized = false;
-          permissions.clearOnceDomains();
-          clearSessionAllowances(allowances);
-          readOnlyMode = false;
-          return { ok: true, message: "Sandbox disabled" };
+          disableInFlight = (async () => {
+            if (enableInFlight) {
+              await enableInFlight.catch(() => {});
+            }
+            sandboxEnabled = false;
+            permissions.cancelPendingPrompts();
+            await resetSandboxManager(sandboxManager, sandboxInitialized);
+            sandboxInitialized = false;
+            permissions.clearOnceDomains();
+            clearSessionAllowances(allowances);
+            readOnlyMode = false;
+            return { ok: true, message: "Sandbox disabled" };
+          })().finally(() => {
+            disableInFlight = undefined;
+          });
+          return disableInFlight;
         },
         async setReadOnly(next?: boolean) {
           if (!sandboxEnabled) {
@@ -338,28 +347,56 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
       };
 
       const eventController = new AbortController();
-      void (async () => {
-        try {
-          for await (const event of ctx.event.subscribe({
-            types: ["permission.asked", "permission.replied", "session.deleted"],
-            signal: eventController.signal,
-          })) {
-            if (
-              event.location?.directory &&
-              canonicalizePath(event.location.directory) !== defaultCwd
-            ) {
-              continue;
-            }
-            if (event.type === "permission.asked") {
-              permissions.onPermissionAsked(event.data.id, event.data.metadata);
-            } else if (event.type === "permission.replied") {
-              permissions.onPermissionReplied(event.data.requestID, event.data.reply);
-            } else if (event.type === "session.deleted") {
-              sessionCwds.delete(event.data.sessionID);
-            }
+      const sleepWithAbort = (ms: number) =>
+        new Promise<void>((resolve) => {
+          if (eventController.signal.aborted) {
+            resolve();
+            return;
           }
-        } catch {
-          // Subscription aborted during plugin teardown.
+          const onAbort = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = setTimeout(() => {
+            eventController.signal.removeEventListener("abort", onAbort);
+            resolve();
+          }, ms);
+          timer.unref();
+          eventController.signal.addEventListener("abort", onAbort, { once: true });
+        });
+      void (async () => {
+        let backoffMs = 100;
+        while (!eventController.signal.aborted) {
+          try {
+            for await (const event of ctx.event.subscribe({
+              types: ["permission.asked", "permission.replied", "session.deleted"],
+              signal: eventController.signal,
+            })) {
+              backoffMs = 100;
+              if (
+                event.location?.directory &&
+                canonicalizePath(event.location.directory) !== defaultCwd
+              ) {
+                continue;
+              }
+              if (event.type === "permission.asked") {
+                permissions.onPermissionAsked(event.data.id, event.data.metadata);
+              } else if (event.type === "permission.replied") {
+                permissions.onPermissionReplied(event.data.requestID, event.data.reply);
+              } else if (event.type === "session.deleted") {
+                sessionCwds.delete(event.data.sessionID);
+              }
+            }
+            if (!eventController.signal.aborted) {
+              await sleepWithAbort(backoffMs);
+              backoffMs = Math.min(backoffMs * 2, 5_000);
+            }
+          } catch (error) {
+            if (eventController.signal.aborted) break;
+            console.error("[opencode-sandbox] Event subscription error; retrying:", error);
+            await sleepWithAbort(backoffMs);
+            backoffMs = Math.min(backoffMs * 2, 5_000);
+          }
         }
       })();
 
@@ -389,10 +426,9 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
               sandboxEnabled,
             ),
             auditLog: permissions.getAuditLog(),
-            logPath: permissions.getAuditLogPath() ?? "",
-            logExists: (() => {
-              const p = permissions.getAuditLogPath();
-              return p ? existsSync(p) : false;
+            ...(() => {
+              const logPath = permissions.getAuditLogPath() ?? "";
+              return { logPath, logExists: logPath ? existsSync(logPath) : false };
             })(),
             settings: toSettingsSnapshot(config),
             globalSettings: toSettingsSnapshot(globalOnlyConfig),
@@ -496,6 +532,8 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
               enabled,
               sandboxUserShell: optBool("sandboxUserShell"),
               enableAccessRequestTool: optBool("enableAccessRequestTool"),
+              showBubble: optBool("showBubble"),
+              showHeaderButton: optBool("showHeaderButton"),
               loadProjectConfig: optBool("loadProjectConfig"),
               persistAlwaysTo,
               networkDisabled: optBool("networkDisabled"),
@@ -593,6 +631,7 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
       return async () => {
         lifecycleEpoch++;
         eventController.abort();
+        await Promise.allSettled([enableInFlight, disableInFlight]);
         sandboxEnabled = false;
         permissions.cancelPendingPrompts();
         await Promise.allSettled([

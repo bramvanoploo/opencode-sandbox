@@ -65,8 +65,17 @@ function loadGuiPlugin() {
         },
         createComponent: (comp: unknown, props: Record<string, any>) => {
           renderedComponents.push({ comp, props });
-          if (props && typeof props === "object" && "children" in props) {
-            void props.children;
+          const evalChildren = (val: unknown): void => {
+            if (typeof val === "function") evalChildren(val());
+            else if (Array.isArray(val)) val.forEach(evalChildren);
+          };
+          if (
+            !(typeof comp === "function" && comp.name === "For") &&
+            props &&
+            typeof props === "object" &&
+            "children" in props
+          ) {
+            evalChildren(props.children);
           }
           if (typeof comp === "function") {
             comp(props);
@@ -117,6 +126,8 @@ function createGuiHarness(
   let sessionGrantCount = opts.initialSessionGrants ?? 0;
   let persistAlwaysTo: "project" | "global" | "session" = "session";
   let sandboxUserShell = true;
+  let showBubble = true;
+  let showHeaderButton = true;
   let projectConfigExists = opts.projectConfigExists ?? true;
   let statusCalls = 0;
   const rpcCalls: Array<{ method: string; options?: any }> = [];
@@ -124,6 +135,8 @@ function createGuiHarness(
   const toasts: any[] = [];
   const dialogs: any[] = [];
   const openedLinks: any[] = [];
+  const launchedPaths: string[] = [];
+  const copiedValues: string[] = [];
   const openedExternalUrls: string[] = [];
   const openedSettings: string[] = [];
   const additions = new Map<unknown, any[]>();
@@ -163,8 +176,16 @@ function createGuiHarness(
       },
     },
     system: {
+      copy: async (value: string) => {
+        copiedValues.push(value);
+      },
       openExternal: (url: string) => {
         openedExternalUrls.push(url);
+      },
+    },
+    desktop: {
+      launch: async (path: string) => {
+        launchedPaths.push(path);
       },
     },
     toast: {
@@ -213,6 +234,8 @@ function createGuiHarness(
             enabled,
             sandboxUserShell,
             enableAccessRequestTool: false,
+            showBubble,
+            showHeaderButton,
             loadProjectConfig: true,
             persistAlwaysTo,
             networkDisabled: false,
@@ -289,6 +312,10 @@ function createGuiHarness(
           rpcCalls.push({ method: "updateSettings", options });
           if (typeof patch?.enabled === "boolean") enabled = patch.enabled;
           if (typeof patch?.sandboxUserShell === "boolean") sandboxUserShell = patch.sandboxUserShell;
+          if (typeof patch?.showBubble === "boolean") showBubble = patch.showBubble;
+          if (typeof patch?.showHeaderButton === "boolean") {
+            showHeaderButton = patch.showHeaderButton;
+          }
           if (patch?.persistAlwaysTo) persistAlwaysTo = patch.persistAlwaysTo;
           return { ok: true, message: "Saved" };
         },
@@ -352,6 +379,8 @@ function createGuiHarness(
     renderedComponents,
     rpcCalls,
     openedLinks,
+    launchedPaths,
+    copiedValues,
     openedExternalUrls,
     openedSettings,
     getStatusCalls: () => statusCalls,
@@ -683,4 +712,120 @@ test("gui plugin does not open the project config when creation fails", async ()
   assert.equal(h.openedLinks.length, 0);
   assert.equal(h.getClosedDialogs(), 1);
   assert.equal(h.toasts.length, 0);
+});
+
+test("gui plugin shows bubble and header button by default and hides them when disabled", async () => {
+  const h = createGuiHarness({ directory: "/proj-a", initialEnabled: true });
+  await h.start();
+
+  assert.ok(h.getComposerPill());
+  assert.ok(h.getTitlebarItem());
+
+  const settingsPage = h.getSettingsPage();
+  settingsPage.render();
+
+  const bubbleSwitch = h.renderedComponents.find(
+    (c) => c.props?.label === "Show prompt bubble",
+  );
+  const headerSwitch = h.renderedComponents.find(
+    (c) => c.props?.label === "Show header toggle button",
+  );
+  assert.ok(bubbleSwitch && headerSwitch);
+  assert.equal(bubbleSwitch.props.checked, true);
+  assert.equal(headerSwitch.props.checked, true);
+
+  bubbleSwitch.props.onChange(false);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(h.getComposerPill(), undefined);
+  assert.ok(h.getTitlebarItem());
+
+  headerSwitch.props.onChange(false);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(h.getComposerPill(), undefined);
+  assert.equal(h.getTitlebarItem(), undefined);
+
+  bubbleSwitch.props.onChange(true);
+  await new Promise((r) => setTimeout(r, 5));
+  headerSwitch.props.onChange(true);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.ok(h.getComposerPill());
+  assert.ok(h.getTitlebarItem());
+});
+
+test("gui plugin hides inactive settings when sandbox is disabled", async () => {
+  const h = createGuiHarness({ directory: "/proj-a", initialEnabled: false });
+  await h.start();
+
+  h.getSettingsPage().render();
+
+  const findByLabel = (label: string) =>
+    h.renderedComponents.find((c) => c.props?.label === label);
+
+  // Controls that remain visible when sandbox is disabled
+  for (const label of [
+    "Enable sandbox",
+    "Show prompt bubble",
+    "Show header toggle button",
+    "Load project sandbox.json",
+  ]) {
+    const comp = findByLabel(label);
+    assert.ok(comp, `missing ${label}`);
+    assert.equal(comp.props.disabled, false, `${label} should stay enabled`);
+  }
+
+  // Controls that do nothing when sandbox is disabled are hidden
+  for (const label of [
+    "Read-only mode",
+    "Sandbox user shell",
+    "Persist Allow always to",
+    "Enable network sandbox",
+    "Allow local port binding",
+    "Allow all Unix sockets",
+    "SSH proxy",
+    "Allow SSH agent socket",
+    "Enable filesystem sandbox",
+    "Deny mandatory CWD dotfiles",
+    "Enable sandbox_request_access tool",
+    "Add Allowed domains",
+    "Add Denied domains",
+    "Add Allowed ports",
+    "Add Allowed Unix sockets",
+    "Add Allowed read paths",
+    "Add Denied read paths",
+    "Add Allowed write paths",
+    "Add Denied write paths",
+    "Add Ignored violations",
+  ]) {
+    assert.equal(findByLabel(label), undefined, `${label} should be hidden`);
+  }
+
+  assert.equal(h.renderedComponents.some((c) => c.props?.children === "Open project"), false);
+  const openGlobalBtn = h.renderedComponents.find((c) => c.props?.children === "Open global");
+  assert.ok(openGlobalBtn);
+  openGlobalBtn.props.onClick();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(h.launchedPaths, ["/home/user/.config/opencode/sandbox.json"]);
+});
+
+test("gui plugin preserves draft on invalid PolicyListEditor save and updates on valid add/remove", async () => {
+  const h = createGuiHarness({ directory: "/proj-a" });
+  await h.start();
+
+  h.getSettingsPage().render();
+
+  // PolicyListEditor keeps draft when validation fails (e.g. invalid port 99999).
+  const portInput = h.renderedComponents.find(
+    (c) => c.props?.label === "Add Allowed ports",
+  );
+  assert.ok(portInput);
+  portInput.props.onInput("99999");
+  await portInput.props.onSubmit();
+  assert.equal(portInput.props.value, "99999");
+  assert.ok(h.toasts.some((t) => t.variant === "error" && t.description.includes("Invalid port")));
+
+  // Valid port saves and clears draft.
+  portInput.props.onInput("443");
+  portInput.props.onSubmit();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(portInput.props.value, "");
 });

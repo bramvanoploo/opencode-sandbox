@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { appendFile, lstat, mkdir, rename, stat, unlink } from "node:fs/promises";
+import { appendFile, lstat, mkdir, rename, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
 
 export type AuditKind = "read" | "write" | "domain" | "shell";
@@ -56,7 +56,6 @@ export class AuditLog {
   private pendingLines: string[] = [];
   private flushTimer: ReturnType<typeof setTimeout> | undefined;
   private flushChain: Promise<void> = Promise.resolve();
-  private currentBytes = -1;
   private dirReady = false;
 
   constructor(options: AuditLogOptions = {}) {
@@ -168,23 +167,11 @@ export class AuditLog {
       const logLstat = await lstat(this.logPath).catch(() => undefined);
       if (logLstat?.isSymbolicLink()) return;
 
-      if (this.currentBytes < 0) {
-        if (logLstat) {
-          this.currentBytes = logLstat.size;
-        } else {
-          try {
-            const info = await stat(this.logPath);
-            this.currentBytes = info.size;
-          } catch {
-            this.currentBytes = 0;
-          }
-        }
-      }
-
+      const currentSize = logLstat?.size ?? 0;
       const chunkBytes = Buffer.byteLength(chunk, "utf8");
       if (
-        this.currentBytes > 0 &&
-        this.currentBytes + chunkBytes > this.maxLogBytes &&
+        currentSize > 0 &&
+        currentSize + chunkBytes > this.maxLogBytes &&
         this.backupPath
       ) {
         const backupLstat = await lstat(this.backupPath).catch(() => undefined);
@@ -192,11 +179,9 @@ export class AuditLog {
           await unlink(this.backupPath).catch(() => {});
         }
         await rename(this.logPath, this.backupPath).catch(() => {});
-        this.currentBytes = 0;
       }
 
       await appendFile(this.logPath, chunk, { encoding: "utf8", mode: 0o600 });
-      this.currentBytes += chunkBytes;
     } catch {
       // Never break sandboxed tool execution if disk logging fails
     }
@@ -211,7 +196,6 @@ export class AuditLog {
       this.flushTimer = undefined;
     }
     this.flushChain = this.flushChain.then(async () => {
-      this.currentBytes = 0;
       for (const file of [this.logPath, this.backupPath]) {
         if (!file) continue;
         await unlink(file).catch(() => {});

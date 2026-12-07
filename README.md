@@ -6,7 +6,7 @@ OS-level sandboxing plugin for [OpenCode](https://opencode.ai/) (v2 plugin API).
 
 Sandboxes OpenCode like this:
 - **File tools (`read`, `write`, `edit`, `patch`, `glob`, `grep`, `list`, `cd`)**: direct control using allow/deny lists with native OpenCode permission prompts (`once` / `always` / `reject`).
-- **Shell (`shell` / `bash` and user shell)**: uses [`@carderne/sandbox-runtime`](https://www.npmjs.com/package/@carderne/sandbox-runtime) (`bubblewrap` on Linux, `sandbox-exec` on macOS) to restrict network domains/ports and filesystem access at the OS level.
+- **Shell (`shell` / `bash` and user shell)**: uses [`@bramvanoploo/sandbox-runtime`](https://www.npmjs.com/package/@bramvanoploo/sandbox-runtime) (`bubblewrap` on Linux, `sandbox-exec` on macOS) to restrict network domains/ports and filesystem access at the OS level.
 - **Activity Log**: records allowed, blocked, and OS-sandboxed actions with secret redaction to a bounded, rotating JSONL log (`~/.config/opencode/sandbox-audit.jsonl`), viewable in OpenCode Desktop (**Settings → Sandbox** / **Activity Log** dialog) and via `/sandbox-log`.
 
 ## Companion Plugin
@@ -18,7 +18,7 @@ Sandboxes OpenCode like this:
 
 ## Prerequisites
 
-`@carderne/sandbox-runtime` requires [`ripgrep`](https://github.com/BurntSushi/ripgrep) (`rg`) on your `PATH` (and `bubblewrap` / `bwrap` + `socat` on Linux).
+`@bramvanoploo/sandbox-runtime` requires [`ripgrep`](https://github.com/BurntSushi/ripgrep) (`rg`) on your `PATH` (and `bubblewrap` / `bwrap` + `socat` on Linux).
 
 ## Installation
 
@@ -90,7 +90,7 @@ Then add `/path/to/opencode-sandbox` to `"plugins"` in your `opencode.json`.
 ## Credits & Acknowledgements
 
 - **Original plugin:** [`pi-sandbox`](https://github.com/carderne/pi-sandbox) ([Pi package page](https://pi.dev/packages/pi-sandbox)) by **Chris Arderne** (`@carderne`), MIT License.
-- **OS sandbox runtime:** [`@carderne/sandbox-runtime`](https://www.npmjs.com/package/@carderne/sandbox-runtime) by **Chris Arderne**, forked from [`anthropic-experimental/sandbox-runtime`](https://github.com/anthropic-experimental/sandbox-runtime).
+- **OS sandbox runtime:** [`@bramvanoploo/sandbox-runtime`](https://www.npmjs.com/package/@bramvanoploo/sandbox-runtime), forked from [`@carderne/sandbox-runtime`](https://www.npmjs.com/package/@carderne/sandbox-runtime) by **Chris Arderne** and [`anthropic-experimental/sandbox-runtime`](https://github.com/anthropic-experimental/sandbox-runtime).
 - **Original Pi sandbox foundation:** [`badlogic/pi-mono`](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/examples/extensions/sandbox/index.ts) by **Mario Zechner**, MIT License.
 
 ## License

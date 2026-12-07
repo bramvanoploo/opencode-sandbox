@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -226,4 +226,25 @@ test("compileGlob rejects pathological recursive wildcards (ReDoS protection)", 
   const pathological = Array.from({ length: 10 }, (_, i) => `**/d${i}`).join("/") + "/file.txt";
   assert.deepEqual(findMalformedGlobPatterns([pathological], "/proj"), [pathological]);
   assert.equal(matchesPattern("/proj/d0/d1/file.txt", [pathological], "/proj"), false);
+
+  const tooLong = `/proj/${"a".repeat(520)}/*.txt`;
+  assert.deepEqual(findMalformedGlobPatterns([tooLong], "/proj"), [tooLong]);
+  assert.equal(matchesPattern(`/proj/${"a".repeat(520)}/x.txt`, [tooLong], "/proj"), false);
+});
+
+test("symlinked subdirectory inside project does not bypass glob denyWrite or denyRead", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "opencode-sandbox-symlink-glob-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const project = join(root, "project");
+  const outside = join(root, "outside");
+  mkdirSync(project);
+  mkdirSync(outside);
+  writeFileSync(join(outside, "key.pem"), "SECRET");
+  symlinkSync(outside, join(project, "sub"));
+
+  assert.equal(decideWritePolicy(join(project, "sub/key.pem"), ["."], ["*.pem"], project), "deny");
+  assert.equal(
+    decideReadPolicy(join(project, "sub/key.pem"), [".", outside], ["*.pem"], project),
+    "deny",
+  );
 });

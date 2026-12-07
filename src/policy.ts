@@ -13,6 +13,10 @@ export function decideWritePolicy(
   return "allow";
 }
 
+export function hasGlobMeta(pattern: string): boolean {
+  return /[*?[\]]/.test(pattern);
+}
+
 /**
  * Read access follows the same precedence as the OS sandbox: the most specific
  * matching rule wins, and allowRead wins a tie. A denyRead entry inside an
@@ -25,28 +29,27 @@ export function decideReadPolicy(
   denyRead: string[],
   baseCwd: string = process.cwd(),
 ): "allow" | "deny" | "prompt" {
-  const absolutePath = canonicalizePath(path, baseCwd);
-  const specificity = (patterns: string[]) =>
-    Math.max(
-      -1,
-      ...patterns
-        .filter((pattern) => matchesCanonicalPath(absolutePath, pattern, baseCwd))
-        .map((pattern) => patternSpecificity(pattern, baseCwd)),
-    );
-  const allow = specificity(allowRead);
+  const lexicalPath = expandPath(path, baseCwd);
+  const canonicalPath = canonicalizePath(path, baseCwd);
+  const maxSpecificity = (patterns: string[]) => {
+    let best = -1;
+    for (const pattern of patterns) {
+      const spec = matchSpecificity(lexicalPath, canonicalPath, pattern, baseCwd);
+      if (spec > best) best = spec;
+    }
+    return best;
+  };
+  const allow = maxSpecificity(allowRead);
   if (allow < 0) return "prompt";
-  return specificity(denyRead) > allow ? "deny" : "allow";
+  return maxSpecificity(denyRead) > allow ? "deny" : "allow";
 }
 
 /** Depth of a pattern's fixed part; a glob ranks above its own base directory. */
-function patternSpecificity(pattern: string, baseCwd: string): number {
-  const depth = (path: string) => path.split("/").filter(Boolean).length;
-  if (!pattern.includes("*")) return 2 * depth(canonicalizePath(pattern, baseCwd));
-  const segments = resolveGlobPattern(pattern, baseCwd).at(-1)!.split("/");
-  const base = segments.slice(
-    0,
-    segments.findIndex((segment) => segment.includes("*")),
-  );
+function globSpecificity(resolvedGlobs: string[]): number {
+  const depth = (p: string) => p.split("/").filter(Boolean).length;
+  const segments = resolvedGlobs.at(-1)!.split("/");
+  const firstGlob = segments.findIndex((segment) => segment.includes("*"));
+  const base = firstGlob >= 0 ? segments.slice(0, firstGlob) : segments;
   return 2 * depth(base.join("/")) + 1;
 }
 
@@ -117,9 +120,12 @@ export function resolveGlobPattern(pattern: string, baseCwd: string = process.cw
   const absolute = expandPath(pattern.includes("/") ? pattern : `**/${pattern}`, baseCwd);
   const segments = absolute.split("/");
   const firstGlob = segments.findIndex((segment) => segment.includes("*"));
-  const prefix = segments.slice(0, firstGlob).join("/") || "/";
+  const prefix = (firstGlob >= 0 ? segments.slice(0, firstGlob) : segments).join("/") || "/";
   const canonicalPrefix = canonicalizePath(prefix, baseCwd);
-  const canonical = [canonicalPrefix.replace(/\/$/, ""), ...segments.slice(firstGlob)].join("/");
+  const canonical =
+    firstGlob >= 0
+      ? [canonicalPrefix.replace(/\/$/, ""), ...segments.slice(firstGlob)].join("/")
+      : canonicalPrefix;
   return canonical === absolute ? [absolute] : [absolute, canonical];
 }
 
@@ -192,19 +198,26 @@ export function findMalformedGlobPatterns(patterns: string[], baseCwd: string): 
   return [...new Set(malformed)];
 }
 
-function matchesCanonicalPath(
-  absolutePath: string,
+/** Returns pattern specificity (>= 0) if it matches, or -1 if it does not. */
+function matchSpecificity(
+  lexicalPath: string,
+  canonicalPath: string,
   pattern: string,
   baseCwd: string,
-): boolean {
+): number {
   if (pattern.includes("*")) {
-    return resolveGlobPattern(pattern, baseCwd).some((glob) =>
-      globToRegExp(glob).test(absolutePath),
-    );
+    const globs = resolveGlobPattern(pattern, baseCwd);
+    const matches = globs.some((glob) => {
+      const re = globToRegExp(glob);
+      return re.test(canonicalPath) || re.test(lexicalPath);
+    });
+    return matches ? globSpecificity(globs) : -1;
   }
   const absolutePattern = canonicalizePath(pattern, baseCwd);
   const separator = absolutePattern.endsWith("/") ? "" : "/";
-  return absolutePath === absolutePattern || absolutePath.startsWith(absolutePattern + separator);
+  const matches =
+    canonicalPath === absolutePattern || canonicalPath.startsWith(absolutePattern + separator);
+  return matches ? 2 * absolutePattern.split("/").filter(Boolean).length : -1;
 }
 
 export function matchesPattern(
@@ -212,8 +225,11 @@ export function matchesPattern(
   patterns: string[],
   baseCwd: string = process.cwd(),
 ): boolean {
-  const absolutePath = canonicalizePath(filePath, baseCwd);
-  return patterns.some((pattern) => matchesCanonicalPath(absolutePath, pattern, baseCwd));
+  const lexicalPath = expandPath(filePath, baseCwd);
+  const canonicalPath = canonicalizePath(filePath, baseCwd);
+  return patterns.some(
+    (pattern) => matchSpecificity(lexicalPath, canonicalPath, pattern, baseCwd) >= 0,
+  );
 }
 
 export interface PatchTarget {

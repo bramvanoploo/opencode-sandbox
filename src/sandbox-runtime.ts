@@ -2,12 +2,12 @@ import type {
   ISandboxManager,
   SandboxAskCallback,
   SandboxRuntimeConfig,
-} from "@carderne/sandbox-runtime";
+} from "@bramvanoploo/sandbox-runtime";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 import type { SandboxConfig } from "./config.js";
-import { canonicalizePath, expandPath, resolveGlobPattern } from "./policy.js";
+import { canonicalizePath, expandPath, hasGlobMeta, resolveGlobPattern } from "./policy.js";
 
 export interface SessionAllowances {
   domains: string[];
@@ -57,7 +57,7 @@ function resolveUnixSockets(config: SandboxConfig): string[] | undefined {
 const canonicalizeFilesystemPatterns = (paths: string[], baseCwd?: string) =>
   unique(
     paths.flatMap((path) => {
-      if (path.includes("*")) return resolveGlobPattern(path, baseCwd);
+      if (hasGlobMeta(path)) return resolveGlobPattern(path, baseCwd);
       return [expandPath(path, baseCwd), canonicalizePath(path, baseCwd)];
     }),
   );
@@ -74,7 +74,7 @@ function sandboxRuntimeReadPaths(platform: NodeJS.Platform): string[] {
 
   // apply-seccomp executes inside the Bubblewrap namespace, so broad rules
   // such as denyRead: ["/home"] must not hide the runtime's bundled helper.
-  const runtimeEntryUrl = import.meta.resolve("@carderne/sandbox-runtime");
+  const runtimeEntryUrl = import.meta.resolve("@bramvanoploo/sandbox-runtime");
   return [fileURLToPath(new URL("../vendor/seccomp", runtimeEntryUrl))];
 }
 
@@ -187,12 +187,16 @@ export function clearSessionAllowances(allowances: SessionAllowances): void {
   allowances.writePaths.length = 0;
 }
 
+const isPosixShell = (shellPath?: string): boolean =>
+  !shellPath || /(?:^|\/)(?:sh|bash|zsh|dash|ksh|ash)$/.test(shellPath);
+
 export async function wrapShellCommand(
   manager: ISandboxManager,
   command: string,
   cwd: string,
   shellPath?: string,
   sshProxy = true,
+  platform: NodeJS.Platform = process.platform,
 ): Promise<string> {
   if (!existsSync(cwd)) {
     throw new Error(`Working directory does not exist: ${cwd}`);
@@ -206,7 +210,7 @@ export async function wrapShellCommand(
       ? socksProxyPort
       : undefined;
   const sshProxyCommand =
-    process.platform === "darwin" && validSocksPort !== undefined
+    platform === "darwin" && validSocksPort !== undefined && isPosixShell(shellPath)
       ? `ssh() { /usr/bin/ssh -o 'ProxyCommand=/usr/bin/nc -X 5 -x localhost:${validSocksPort} %h %p' "$@"; }; `
       : "";
   return manager.wrapWithSandbox(`${sshProxyCommand}${command}`, shellPath);

@@ -5,10 +5,12 @@ import {
   SettingsPage,
   Style,
   TitlebarItem,
+  type Context as GuiPluginContext,
   type IconName,
 } from "@opencode/plugin/gui";
 import { createEffect, createSignal, For } from "solid-js";
 import {
+  DEFAULT_SETTINGS_SNAPSHOT,
   extractNotifyPayload,
   formatRpcError,
   isRecord,
@@ -16,33 +18,67 @@ import {
   SandboxRpc,
   type AuditEntry,
   type PersistScope,
-  type SandboxSettingsSnapshot,
   type SandboxStatusPayload,
 } from "./rpc.js";
 
-const DEFAULT_SETTINGS_SNAPSHOT: SandboxSettingsSnapshot = {
-  enabled: true,
-  sandboxUserShell: true,
-  enableAccessRequestTool: false,
-  loadProjectConfig: true,
-  persistAlwaysTo: "session",
-  networkDisabled: false,
-  allowLocalBinding: false,
-  allowAllUnixSockets: false,
-  allowSSHAgentSocket: false,
-  sshProxy: true,
-  filesystemDisabled: false,
-  denyMandatoryCwdFiles: true,
-  allowedDomains: [],
-  deniedDomains: [],
-  allowedPorts: [],
-  allowUnixSockets: [],
-  allowRead: [],
-  denyRead: [],
-  allowWrite: [],
-  denyWrite: [],
-  ignoreViolations: [],
-};
+const SANDBOX_LINKS: ReadonlyArray<{
+  title: string;
+  description: string;
+  icon: IconName;
+  label: string;
+  url: string;
+}> = [
+  {
+    title: "GitHub repository",
+    description: "Source code, releases, and documentation.",
+    icon: "github",
+    label: "Open GitHub",
+    url: "https://github.com/bramvanoploo/opencode-sandbox",
+  },
+  {
+    title: "Issue tracker",
+    description: "Report bugs or request new features.",
+    icon: "circle-exclamation",
+    label: "Open Issues",
+    url: "https://github.com/bramvanoploo/opencode-sandbox/issues",
+  },
+  {
+    title: "npm package",
+    description: "Published @bramvanoploo/opencode-sandbox package on npmjs.",
+    icon: "cube",
+    label: "Open npm",
+    url: "https://www.npmjs.com/package/@bramvanoploo/opencode-sandbox",
+  },
+];
+
+async function openGlobalConfigPath(
+  path: string,
+  deps: {
+    desktop?: { launch: (target: string) => Promise<unknown> };
+    system: { copy: (text: string) => Promise<void> };
+    toast: { show: (opts: { title: string; description: string; variant?: "error"; icon?: IconName }) => void };
+  },
+): Promise<void> {
+  if (!path) return;
+  try {
+    if (deps.desktop) {
+      await deps.desktop.launch(path);
+      return;
+    }
+    await deps.system.copy(path);
+    deps.toast.show({
+      title: "Sandbox",
+      description: `Copied config path: ${path}`,
+    });
+  } catch (error) {
+    deps.toast.show({
+      title: "Sandbox",
+      description: `Could not open ${path}: ${formatRpcError(error)}`,
+      variant: "error",
+      icon: "circle-exclamation",
+    });
+  }
+}
 
 const DEFAULT_STATUS: SandboxStatusPayload = {
   enabled: false,
@@ -93,13 +129,359 @@ function pillDetail(current: SandboxStatusPayload): string {
   return current.initialized ? "OS enforced" : "Hooks only";
 }
 
-function stringList(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+function summarizeAuditCounts(entries: AuditEntry[]) {
+  let allowed = 0;
+  let blocked = 0;
+  let shell = 0;
+  for (const entry of entries) {
+    if (isAllowedAction(entry.action)) allowed++;
+    else blocked++;
+    if (entry.kind === "shell") shell++;
+  }
+  return { all: entries.length, allowed, blocked, shell };
 }
 
-function numberList(value: unknown): number[] {
-  if (!Array.isArray(value)) return [];
-  return value.filter((item): item is number => typeof item === "number" && Number.isInteger(item));
+function SettingsSwitchRow(props: {
+  ui: GuiPluginContext["ui"];
+  id?: string;
+  title: string;
+  description: string;
+  label?: string;
+  checked: boolean;
+  disabled: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <props.ui.SettingsRow id={props.id} title={props.title} description={props.description}>
+      <props.ui.Switch
+        label={props.label ?? props.title}
+        hideLabel
+        checked={props.checked}
+        disabled={props.disabled}
+        onChange={props.onChange}
+      />
+    </props.ui.SettingsRow>
+  );
+}
+
+function PolicyListEditorView(props: {
+  ui: GuiPluginContext["ui"];
+  monoFont: string;
+  title: string;
+  description: string;
+  placeholder: string;
+  emptyText: string;
+  busy: () => boolean;
+  items: () => string[];
+  onSave: (next: string[]) => boolean | Promise<boolean>;
+}) {
+  const [draft, setDraft] = createSignal("");
+  const addItem = async () => {
+    if (props.busy()) return;
+    const val = draft().trim();
+    if (!val) return;
+    const current = props.items();
+    if (current.includes(val)) {
+      setDraft("");
+      return;
+    }
+    const saved = await props.onSave([...current, val]);
+    if (saved !== false) {
+      setDraft("");
+    }
+  };
+  return (
+    <props.ui.SettingsRow title={props.title} description={props.description}>
+      <div
+        style={{
+          display: "flex",
+          "flex-direction": "column",
+          gap: "6px",
+          width: "320px",
+          "max-width": "100%",
+          "box-sizing": "border-box",
+        }}
+      >
+        <div
+          style={{
+            "max-height": "116px",
+            "overflow-y": "auto",
+            display: "flex",
+            "flex-direction": "column",
+            gap: "2px",
+            padding: "6px 8px",
+            background: "rgba(128, 128, 128, 0.05)",
+            border: "1px solid var(--border-weak-base, rgba(128,128,128,0.22))",
+            "border-radius": "6px",
+            "box-sizing": "border-box",
+          }}
+        >
+          {props.items().length === 0 ? (
+            <div style={{ opacity: "0.6", "font-size": "12px", padding: "2px 0" }}>
+              {props.emptyText}
+            </div>
+          ) : (
+            <For each={props.items()}>
+              {(item) => (
+                <div
+                  style={{
+                    display: "flex",
+                    "align-items": "center",
+                    "justify-content": "space-between",
+                    gap: "8px",
+                    "min-height": "24px",
+                  }}
+                >
+                  <span
+                    style={{
+                      "font-family": props.monoFont,
+                      "font-size": "12px",
+                      "word-break": "break-all",
+                      flex: "1",
+                      "min-width": "0",
+                    }}
+                  >
+                    {item}
+                  </span>
+                  <props.ui.Button
+                    variant="ghost"
+                    size="small"
+                    disabled={props.busy()}
+                    onClick={() =>
+                      void props.onSave(props.items().filter((entry) => entry !== item))
+                    }
+                  >
+                    ×
+                  </props.ui.Button>
+                </div>
+              )}
+            </For>
+          )}
+        </div>
+        <div
+          style={{
+            display: "flex",
+            "align-items": "center",
+            gap: "6px",
+            width: "100%",
+            "box-sizing": "border-box",
+          }}
+        >
+          <div style={{ flex: "1", "min-width": "0" }}>
+            <props.ui.TextInput
+              label={`Add ${props.title}`}
+              placeholder={props.placeholder}
+              value={draft()}
+              disabled={props.busy()}
+              onInput={setDraft}
+              onSubmit={() => void addItem()}
+            />
+          </div>
+          <props.ui.Button
+            variant="neutral"
+            disabled={props.busy()}
+            onClick={() => void addItem()}
+          >
+            Add
+          </props.ui.Button>
+        </div>
+      </div>
+    </props.ui.SettingsRow>
+  );
+}
+
+function ActivityLogViewerView(props: {
+  ui: GuiPluginContext["ui"];
+  monoFont: string;
+  status: () => SandboxStatusPayload;
+  busy: () => boolean;
+  showRefresh?: boolean;
+  onRefresh: () => void;
+  onClear: () => void;
+  onOpenLog: (href: string) => void;
+}) {
+  const [logFilter, setLogFilter] = createSignal<"all" | "allowed" | "blocked" | "shell">("all");
+  const [keyword, setKeyword] = createSignal("");
+  const counts = () => summarizeAuditCounts(props.status().auditLog);
+  const filteredLog = () => {
+    const entries = [...props.status().auditLog].reverse();
+    const filter = logFilter();
+    const query = keyword().trim().toLowerCase();
+    return entries.filter((e) => {
+      if (filter === "allowed" && !isAllowedAction(e.action)) return false;
+      if (filter === "blocked" && isAllowedAction(e.action)) return false;
+      if (filter === "shell" && e.kind !== "shell") return false;
+      if (!query) return true;
+      return (
+        e.target.toLowerCase().includes(query) ||
+        e.kind.toLowerCase().includes(query) ||
+        e.action.toLowerCase().includes(query) ||
+        (e.detail ?? "").toLowerCase().includes(query)
+      );
+    });
+  };
+
+  return (
+    <div style={{ display: "flex", "flex-direction": "column", gap: "8px", width: "100%" }}>
+      <div
+        style={{
+          display: "flex",
+          "justify-content": "space-between",
+          "align-items": "center",
+          "flex-wrap": "wrap",
+          gap: "8px",
+        }}
+      >
+        <div style={{ display: "flex", gap: "6px", "flex-wrap": "wrap" }}>
+          <props.ui.Button
+            variant={logFilter() === "all" ? "contrast" : "neutral"}
+            size="small"
+            onClick={() => setLogFilter("all")}
+          >
+            {`All (${counts().all})`}
+          </props.ui.Button>
+          <props.ui.Button
+            variant={logFilter() === "allowed" ? "contrast" : "neutral"}
+            size="small"
+            onClick={() => setLogFilter("allowed")}
+          >
+            {`Allowed (${counts().allowed})`}
+          </props.ui.Button>
+          <props.ui.Button
+            variant={logFilter() === "blocked" ? "contrast" : "neutral"}
+            size="small"
+            onClick={() => setLogFilter("blocked")}
+          >
+            {`Blocked (${counts().blocked})`}
+          </props.ui.Button>
+          <props.ui.Button
+            variant={logFilter() === "shell" ? "contrast" : "neutral"}
+            size="small"
+            onClick={() => setLogFilter("shell")}
+          >
+            {`Shell (${counts().shell})`}
+          </props.ui.Button>
+        </div>
+        <div style={{ display: "flex", gap: "6px", "align-items": "center" }}>
+          {props.showRefresh ? (
+            <props.ui.Button
+              variant="neutral"
+              size="small"
+              disabled={props.busy()}
+              onClick={props.onRefresh}
+            >
+              Refresh
+            </props.ui.Button>
+          ) : null}
+          <props.ui.Button
+            variant="ghost"
+            size="small"
+            disabled={props.busy() || counts().all === 0}
+            onClick={props.onClear}
+          >
+            Clear log
+          </props.ui.Button>
+        </div>
+      </div>
+      <div style={{ width: "100%", "max-width": "420px" }}>
+        <props.ui.TextInput
+          label="Filter sandbox log"
+          placeholder="Filter by keyword..."
+          value={keyword()}
+          onInput={setKeyword}
+        />
+      </div>
+      {props.status().logPath ? (
+        <div
+          style={{
+            display: "flex",
+            "align-items": "center",
+            "justify-content": "space-between",
+            gap: "8px",
+            "flex-wrap": "wrap",
+          }}
+        >
+          <div
+            style={{
+              "font-size": "11px",
+              opacity: "0.7",
+              "font-family": props.monoFont,
+              "word-break": "break-all",
+            }}
+          >
+            {`Log file: ${props.status().logPath}`}
+          </div>
+          <props.ui.Button
+            variant="ghost"
+            size="small"
+            onClick={() => props.onOpenLog(props.status().logPath!)}
+          >
+            Open log file
+          </props.ui.Button>
+        </div>
+      ) : null}
+      <div
+        style={{
+          "max-height": "340px",
+          "overflow-y": "auto",
+          display: "flex",
+          "flex-direction": "column",
+          gap: "4px",
+          padding: "8px",
+          background: "rgba(128, 128, 128, 0.05)",
+          border: "1px solid var(--border-weak-base, rgba(128,128,128,0.22))",
+          "border-radius": "6px",
+        }}
+      >
+        {filteredLog().length === 0 ? (
+          <div style={{ opacity: "0.6", "font-size": "12px", padding: "4px 0" }}>
+            No matching sandbox log entries.
+          </div>
+        ) : (
+          <For each={filteredLog()}>
+            {(entry) => {
+              const allowed = isAllowedAction(entry.action);
+              return (
+                <div
+                  style={{
+                    display: "flex",
+                    "align-items": "baseline",
+                    gap: "8px",
+                    "font-family": props.monoFont,
+                    "font-size": "12px",
+                    padding: "3px 4px",
+                    "border-bottom": "1px solid rgba(128,128,128,0.12)",
+                  }}
+                >
+                  <span style={{ opacity: "0.6", "flex-shrink": "0" }}>
+                    {new Date(entry.timestamp).toLocaleTimeString()}
+                  </span>
+                  <span
+                    style={{
+                      color: allowed ? "#3f8f5b" : "#b94a48",
+                      "font-weight": "600",
+                      "flex-shrink": "0",
+                    }}
+                  >
+                    {entry.action}
+                  </span>
+                  <span style={{ opacity: "0.75", "flex-shrink": "0" }}>{entry.kind}</span>
+                  <span style={{ "word-break": "break-all", flex: "1" }}>{entry.target}</span>
+                  {entry.detail ? (
+                    <span style={{ opacity: "0.65", "flex-shrink": "0" }}>{entry.detail}</span>
+                  ) : null}
+                </div>
+              );
+            }}
+          </For>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 }
 
 function parseAuditLog(value: unknown): AuditEntry[] {
@@ -135,6 +517,8 @@ function parseSettingsSnapshot(rawSettings: Record<string, unknown>) {
     enabled: rawSettings.enabled !== false,
     sandboxUserShell: rawSettings.sandboxUserShell !== false,
     enableAccessRequestTool: rawSettings.enableAccessRequestTool === true,
+    showBubble: rawSettings.showBubble !== false,
+    showHeaderButton: rawSettings.showHeaderButton !== false,
     loadProjectConfig: rawSettings.loadProjectConfig !== false,
     persistAlwaysTo,
     networkDisabled: rawSettings.networkDisabled === true,
@@ -146,7 +530,7 @@ function parseSettingsSnapshot(rawSettings: Record<string, unknown>) {
     denyMandatoryCwdFiles: rawSettings.denyMandatoryCwdFiles !== false,
     allowedDomains: stringList(rawSettings.allowedDomains),
     deniedDomains: stringList(rawSettings.deniedDomains),
-    allowedPorts: numberList(rawSettings.allowedPorts),
+    allowedPorts: parseAllowedPorts(rawSettings.allowedPorts) ?? [],
     allowUnixSockets: stringList(rawSettings.allowUnixSockets),
     allowRead: stringList(rawSettings.allowRead),
     denyRead: stringList(rawSettings.denyRead),
@@ -311,44 +695,63 @@ export default Plugin.define({
 
     const toggleSandbox = () =>
       runAction("toggle sandbox", async () => {
+        const requestedDirectory = ctx.sessions.current()?.directory;
         const raw = await ctx.client.rpc(SandboxRpc).toggle({}, rpcOptions());
-        if (ctx.signal.aborted) return;
+        if (ctx.signal.aborted || ctx.sessions.current()?.directory !== requestedDirectory) return;
         const res = isRecord(raw) ? raw : {};
         setStatus((prev) => ({
           ...prev,
           enabled: res.enabled === true,
           readOnly: res.enabled === true ? prev.readOnly : false,
         }));
+        await refreshStatus();
       });
 
     const toggleReadOnly = () =>
       runAction("toggle read-only mode", async () => {
         if (!status().enabled) return;
+        const requestedDirectory = ctx.sessions.current()?.directory;
         const raw = await ctx.client.rpc(SandboxRpc).setReadOnly({}, rpcOptions());
-        if (ctx.signal.aborted) return;
+        if (ctx.signal.aborted || ctx.sessions.current()?.directory !== requestedDirectory) return;
         const res = isRecord(raw) ? raw : {};
         setStatus((prev) => ({ ...prev, readOnly: res.readOnly === true }));
       });
 
     const resetSessionGrants = () =>
       runAction("clear session grants", async () => {
+        const requestedDirectory = ctx.sessions.current()?.directory;
         await ctx.client.rpc(SandboxRpc).resetSession({}, rpcOptions());
-        if (!ctx.signal.aborted) {
-          setStatus((prev) => ({ ...prev, sessionGrantCount: 0 }));
-        }
+        if (ctx.signal.aborted || ctx.sessions.current()?.directory !== requestedDirectory) return;
+        setStatus((prev) => ({ ...prev, sessionGrantCount: 0 }));
       });
 
-    const updateSettings = (patch: Record<string, unknown>) =>
-      runAction("save sandbox settings", async () => {
-        await ctx.client.rpc(SandboxRpc).updateSettings(
+    const updateSettings = async (patch: Record<string, unknown>): Promise<boolean> => {
+      let saved = false;
+      await runAction("save sandbox settings", async () => {
+        const raw = await ctx.client.rpc(SandboxRpc).updateSettings(
           {
             scope: "global",
             ...patch,
           },
           rpcOptions(),
         );
+        if (isRecord(raw) && raw.ok === false) {
+          ctx.toast.show({
+            title: "Sandbox",
+            description:
+              typeof raw.message === "string" ? raw.message : "Failed to save sandbox settings.",
+            variant: "error",
+            icon: "circle-exclamation",
+          });
+        } else {
+          saved = true;
+        }
         await refreshStatus();
       });
+      return saved;
+    };
+
+    const openGlobalConfig = () => openGlobalConfigPath(status().globalPath, ctx);
 
     const openProjectConfig = () => {
       const current = status();
@@ -422,305 +825,41 @@ export default Plugin.define({
       placeholder: string;
       emptyText: string;
       items: () => string[];
-      onSave: (next: string[]) => void;
-    }) => {
-      const [draft, setDraft] = createSignal("");
-      const addItem = () => {
-        const val = draft().trim();
-        if (!val) return;
-        const current = props.items();
-        if (!current.includes(val)) {
-          props.onSave([...current, val]);
-        }
-        setDraft("");
-      };
-      return (
-        <ctx.ui.SettingsRow title={props.title} description={props.description}>
-          <div
-            style={{
-              display: "flex",
-              "flex-direction": "column",
-              gap: "6px",
-              width: "320px",
-              "max-width": "100%",
-              "box-sizing": "border-box",
-            }}
-          >
-            <div
-              style={{
-                "max-height": "116px",
-                "overflow-y": "auto",
-                display: "flex",
-                "flex-direction": "column",
-                gap: "2px",
-                padding: "6px 8px",
-                background: "rgba(128, 128, 128, 0.05)",
-                border: "1px solid var(--border-weak-base, rgba(128,128,128,0.22))",
-                "border-radius": "6px",
-                "box-sizing": "border-box",
-              }}
-            >
-              {props.items().length === 0 ? (
-                <div style={{ opacity: "0.6", "font-size": "12px", padding: "2px 0" }}>
-                  {props.emptyText}
-                </div>
-              ) : (
-                <For each={props.items()}>
-                  {(item) => (
-                    <div
-                      style={{
-                        display: "flex",
-                        "align-items": "center",
-                        "justify-content": "space-between",
-                        gap: "8px",
-                        "min-height": "24px",
-                      }}
-                    >
-                      <span
-                        style={{
-                          "font-family": ctx.appearance.font("mono"),
-                          "font-size": "12px",
-                          "word-break": "break-all",
-                          flex: "1",
-                          "min-width": "0",
-                        }}
-                      >
-                        {item}
-                      </span>
-                      <ctx.ui.Button
-                        variant="ghost"
-                        size="small"
-                        disabled={busy()}
-                        onClick={() => props.onSave(props.items().filter((entry) => entry !== item))}
-                      >
-                        ×
-                      </ctx.ui.Button>
-                    </div>
-                  )}
-                </For>
-              )}
-            </div>
-            <div
-              style={{
-                display: "flex",
-                "align-items": "center",
-                gap: "6px",
-                width: "100%",
-                "box-sizing": "border-box",
-              }}
-            >
-              <div style={{ flex: "1", "min-width": "0" }}>
-                <ctx.ui.TextInput
-                  label={`Add ${props.title}`}
-                  placeholder={props.placeholder}
-                  value={draft()}
-                  disabled={busy()}
-                  onInput={setDraft}
-                  onSubmit={addItem}
-                />
-              </div>
-              <ctx.ui.Button variant="neutral" disabled={busy()} onClick={addItem}>
-                Add
-              </ctx.ui.Button>
-            </div>
-          </div>
-        </ctx.ui.SettingsRow>
-      );
-    };
+      onSave: (next: string[]) => boolean | Promise<boolean>;
+    }) => (
+      <PolicyListEditorView
+        ui={ctx.ui}
+        monoFont={ctx.appearance.font("mono")}
+        busy={busy}
+        title={props.title}
+        description={props.description}
+        placeholder={props.placeholder}
+        emptyText={props.emptyText}
+        items={props.items}
+        onSave={props.onSave}
+      />
+    );
 
     const clearAuditLog = () =>
       runAction("clear sandbox log", async () => {
+        const requestedDirectory = ctx.sessions.current()?.directory;
         await ctx.client.rpc(SandboxRpc).clearLog({}, rpcOptions());
-        if (!ctx.signal.aborted) {
-          setStatus((prev) => ({ ...prev, auditLog: [] }));
-        }
+        if (ctx.signal.aborted || ctx.sessions.current()?.directory !== requestedDirectory) return;
+        setStatus((prev) => ({ ...prev, auditLog: [] }));
       });
 
-    const ActivityLogViewer = (props: { showRefresh?: boolean }) => {
-      const [logFilter, setLogFilter] = createSignal<"all" | "allowed" | "blocked" | "shell">("all");
-      const [keyword, setKeyword] = createSignal("");
-      const filteredLog = () => {
-        const entries = [...status().auditLog].reverse();
-        const filter = logFilter();
-        const query = keyword().trim().toLowerCase();
-        return entries.filter((e) => {
-          if (filter === "allowed" && !isAllowedAction(e.action)) return false;
-          if (filter === "blocked" && isAllowedAction(e.action)) return false;
-          if (filter === "shell" && e.kind !== "shell") return false;
-          if (!query) return true;
-          return (
-            e.target.toLowerCase().includes(query) ||
-            e.kind.toLowerCase().includes(query) ||
-            e.action.toLowerCase().includes(query) ||
-            (e.detail ?? "").toLowerCase().includes(query)
-          );
-        });
-      };
-
-      return (
-        <div style={{ display: "flex", "flex-direction": "column", gap: "8px", width: "100%" }}>
-          <div
-            style={{
-              display: "flex",
-              "justify-content": "space-between",
-              "align-items": "center",
-              "flex-wrap": "wrap",
-              gap: "8px",
-            }}
-          >
-            <div style={{ display: "flex", gap: "6px", "flex-wrap": "wrap" }}>
-              <ctx.ui.Button
-                variant={logFilter() === "all" ? "contrast" : "neutral"}
-                size="small"
-                onClick={() => setLogFilter("all")}
-              >
-                {`All (${status().auditLog.length})`}
-              </ctx.ui.Button>
-              <ctx.ui.Button
-                variant={logFilter() === "allowed" ? "contrast" : "neutral"}
-                size="small"
-                onClick={() => setLogFilter("allowed")}
-              >
-                {`Allowed (${status().auditLog.filter((e) => isAllowedAction(e.action)).length})`}
-              </ctx.ui.Button>
-              <ctx.ui.Button
-                variant={logFilter() === "blocked" ? "contrast" : "neutral"}
-                size="small"
-                onClick={() => setLogFilter("blocked")}
-              >
-                {`Blocked (${status().auditLog.filter((e) => !isAllowedAction(e.action)).length})`}
-              </ctx.ui.Button>
-              <ctx.ui.Button
-                variant={logFilter() === "shell" ? "contrast" : "neutral"}
-                size="small"
-                onClick={() => setLogFilter("shell")}
-              >
-                {`Shell (${status().auditLog.filter((e) => e.kind === "shell").length})`}
-              </ctx.ui.Button>
-            </div>
-            <div style={{ display: "flex", gap: "6px", "align-items": "center" }}>
-              {props.showRefresh ? (
-                <ctx.ui.Button
-                  variant="neutral"
-                  size="small"
-                  disabled={busy()}
-                  onClick={() => void refreshStatus(true)}
-                >
-                  Refresh
-                </ctx.ui.Button>
-              ) : null}
-              <ctx.ui.Button
-                variant="ghost"
-                size="small"
-                disabled={busy() || status().auditLog.length === 0}
-                onClick={() => void clearAuditLog()}
-              >
-                Clear log
-              </ctx.ui.Button>
-            </div>
-          </div>
-          <div style={{ width: "100%", "max-width": "420px" }}>
-            <ctx.ui.TextInput
-              label="Filter sandbox log"
-              placeholder="Filter by keyword..."
-              value={keyword()}
-              onInput={setKeyword}
-            />
-          </div>
-          {status().logPath ? (
-            <div
-              style={{
-                display: "flex",
-                "align-items": "center",
-                "justify-content": "space-between",
-                gap: "8px",
-                "flex-wrap": "wrap",
-              }}
-            >
-              <div
-                style={{
-                  "font-size": "11px",
-                  opacity: "0.7",
-                  "font-family": ctx.appearance.font("mono"),
-                  "word-break": "break-all",
-                }}
-              >
-                {`Log file: ${status().logPath}`}
-              </div>
-              <ctx.ui.Button
-                variant="ghost"
-                size="small"
-                onClick={() => ctx.links.open({ href: status().logPath!, exact: true })}
-              >
-                Open log file
-              </ctx.ui.Button>
-            </div>
-          ) : null}
-          <div
-            style={{
-              "max-height": "340px",
-              "overflow-y": "auto",
-              display: "flex",
-              "flex-direction": "column",
-              gap: "4px",
-              padding: "8px",
-              background: "rgba(128, 128, 128, 0.05)",
-              border: "1px solid var(--border-weak-base, rgba(128,128,128,0.22))",
-              "border-radius": "6px",
-            }}
-          >
-            {filteredLog().length === 0 ? (
-              <div style={{ opacity: "0.6", "font-size": "12px", padding: "4px 0" }}>
-                No matching sandbox log entries.
-              </div>
-            ) : (
-              <For each={filteredLog()}>
-                {(entry) => {
-                  const allowed = isAllowedAction(entry.action);
-                  return (
-                    <div
-                      style={{
-                        display: "flex",
-                        "align-items": "baseline",
-                        gap: "8px",
-                        "font-family": ctx.appearance.font("mono"),
-                        "font-size": "12px",
-                        padding: "3px 4px",
-                        "border-bottom": "1px solid rgba(128,128,128,0.12)",
-                      }}
-                    >
-                      <span style={{ opacity: "0.6", "flex-shrink": "0" }}>
-                        {new Date(entry.timestamp).toLocaleTimeString()}
-                      </span>
-                      <span
-                        style={{
-                          color: allowed ? "#3f8f5b" : "#b94a48",
-                          "font-weight": "600",
-                          "flex-shrink": "0",
-                        }}
-                      >
-                        {entry.action}
-                      </span>
-                      <span style={{ opacity: "0.75", "flex-shrink": "0" }}>
-                        {entry.kind}
-                      </span>
-                      <span style={{ "word-break": "break-all", flex: "1" }}>
-                        {entry.target}
-                      </span>
-                      {entry.detail ? (
-                        <span style={{ opacity: "0.65", "flex-shrink": "0" }}>
-                          {entry.detail}
-                        </span>
-                      ) : null}
-                    </div>
-                  );
-                }}
-              </For>
-            )}
-          </div>
-        </div>
-      );
-    };
+    const ActivityLogViewer = (props: { showRefresh?: boolean }) => (
+      <ActivityLogViewerView
+        ui={ctx.ui}
+        monoFont={ctx.appearance.font("mono")}
+        status={status}
+        busy={busy}
+        showRefresh={props.showRefresh}
+        onRefresh={() => void refreshStatus(true)}
+        onClear={() => void clearAuditLog()}
+        onOpenLog={(href) => ctx.links.open({ href, exact: true })}
+      />
+    );
 
     const openStatusDialog = (initialTab: "overview" | "log" = "overview"): void => {
       void refreshStatus(true);
@@ -836,6 +975,7 @@ export default Plugin.define({
       id: "sandbox",
       show: (input) => {
         const current = status();
+        if (current.settings.showBubble === false) return undefined;
         const session = input.session;
         const projectHref =
           current.projectPath ||
@@ -924,6 +1064,7 @@ export default Plugin.define({
 
     ctx.add(TitlebarItem, () => {
       const current = status();
+      if (current.settings.showHeaderButton === false) return undefined;
       return {
         id: "sandbox",
         label: pillLabel(current),
@@ -944,6 +1085,8 @@ export default Plugin.define({
         { id: "enabled", title: "Enable sandbox", description: "Protect files and network access" },
         { id: "user-shell", title: "Sandbox user shell", description: "Apply sandbox rules to user shell commands" },
         { id: "persist", title: "Persist approvals to", description: "Where Allow always writes new rules" },
+        { id: "show-bubble", title: "Show prompt bubble", description: "Show the Sandbox bubble above the prompt input" },
+        { id: "show-header-button", title: "Show header toggle button", description: "Show the Sandbox toggle button in the window header" },
       ],
       render: () => (
         <ctx.ui.SettingsLayout
@@ -951,281 +1094,259 @@ export default Plugin.define({
           description="OS-level sandboxing and native permission controls for OpenCode."
         >
           <ctx.ui.SettingsSection title="Runtime">
-            <ctx.ui.SettingsRow
+            <SettingsSwitchRow
+              ui={ctx.ui}
+              id="enabled"
               title="Enable sandbox"
               description="Enforce filesystem and network policies for tools and shell commands."
-            >
-              <ctx.ui.Switch
-                label="Enable sandbox"
-                hideLabel
-                checked={activeSettings().enabled}
-                disabled={busy()}
-                onChange={(checked) => void updateSettings({ enabled: checked })}
-              />
-            </ctx.ui.SettingsRow>
-            <ctx.ui.SettingsRow
-              title="Read-only mode (session)"
-              description="Temporarily block all writes without editing sandbox.json."
-            >
-              <ctx.ui.Switch
+              checked={activeSettings().enabled}
+              disabled={busy()}
+              onChange={(checked) => void updateSettings({ enabled: checked })}
+            />
+            {status().enabled ? (
+              <SettingsSwitchRow
+                ui={ctx.ui}
+                title="Read-only mode (session)"
+                description="Temporarily block all writes without editing sandbox.json."
                 label="Read-only mode"
-                hideLabel
                 checked={status().readOnly}
-                disabled={busy() || !status().enabled}
+                disabled={busy()}
                 onChange={() => void toggleReadOnly()}
               />
-            </ctx.ui.SettingsRow>
-            <ctx.ui.SettingsRow
-              title="Sandbox user shell"
-              description="Apply sandbox rules to interactive user shell commands as well as AI shell calls."
-            >
-              <ctx.ui.Switch
-                label="Sandbox user shell"
-                hideLabel
-                checked={activeSettings().sandboxUserShell}
-                disabled={busy()}
-                onChange={(checked) => void updateSettings({ sandboxUserShell: checked })}
-              />
-            </ctx.ui.SettingsRow>
-            <ctx.ui.SettingsRow
-              title="Persist Allow always to"
-              description="Target configuration layer updated when you choose Allow always."
-            >
-              <ctx.ui.Select
-                label="Persist Allow always to"
-                options={[
-                  { value: "session", label: "Session only" },
-                  { value: "global", label: "Global (~/.config/opencode/sandbox.json)" },
-                ]}
-                value={activeSettings().persistAlwaysTo}
-                disabled={busy()}
-                onChange={(value: string) => {
-                  if (value === "global" || value === "session") {
-                    void updateSettings({ persistAlwaysTo: value });
-                  }
-                }}
-              />
-            </ctx.ui.SettingsRow>
+            ) : null}
+            {activeSettings().enabled ? (
+              <>
+                <SettingsSwitchRow
+                  ui={ctx.ui}
+                  id="user-shell"
+                  title="Sandbox user shell"
+                  description="Apply sandbox rules to interactive user shell commands as well as AI shell calls."
+                  checked={activeSettings().sandboxUserShell}
+                  disabled={busy()}
+                  onChange={(checked) => void updateSettings({ sandboxUserShell: checked })}
+                />
+                <ctx.ui.SettingsRow
+                  id="persist"
+                  title="Persist Allow always to"
+                  description="Target configuration layer updated when you choose Allow always."
+                >
+                  <ctx.ui.Select
+                    label="Persist Allow always to"
+                    options={[
+                      { value: "session", label: "Session only" },
+                      { value: "global", label: "Global (~/.config/opencode/sandbox.json)" },
+                    ]}
+                    value={activeSettings().persistAlwaysTo}
+                    disabled={busy()}
+                    onChange={(value: string) => {
+                      if (value === "global" || value === "session") {
+                        void updateSettings({ persistAlwaysTo: value });
+                      }
+                    }}
+                  />
+                </ctx.ui.SettingsRow>
+              </>
+            ) : null}
+            <SettingsSwitchRow
+              ui={ctx.ui}
+              id="show-bubble"
+              title="Show prompt bubble"
+              description="Show the Sandbox bubble above the prompt input to quickly toggle sandboxing and view status."
+              checked={activeSettings().showBubble}
+              disabled={busy()}
+              onChange={(checked) => void updateSettings({ showBubble: checked })}
+            />
+            <SettingsSwitchRow
+              ui={ctx.ui}
+              id="show-header-button"
+              title="Show header toggle button"
+              description="Show the Sandbox toggle button in the window header to enable or disable sandboxing."
+              checked={activeSettings().showHeaderButton}
+              disabled={busy()}
+              onChange={(checked) => void updateSettings({ showHeaderButton: checked })}
+            />
           </ctx.ui.SettingsSection>
-          <ctx.ui.SettingsSection title="Network Policies">
-            <ctx.ui.SettingsRow
-              title="Enable network sandbox"
-              description="Enforce network domain and socket rules (turn off for unrestricted network access)."
-            >
-              <ctx.ui.Switch
-                label="Enable network sandbox"
-                hideLabel
-                checked={!activeSettings().networkDisabled}
-                disabled={busy()}
-                onChange={(checked) => void updateSettings({ networkDisabled: !checked })}
-              />
-            </ctx.ui.SettingsRow>
-            <PolicyListEditor
-              title="Allowed domains"
-              description="Hostnames and wildcards permitted without prompting."
-              placeholder="e.g. api.github.com or *.npmjs.org"
-              emptyText="No allowed domains configured"
-              items={() => activeSettings().allowedDomains}
-              onSave={(allowedDomains) => void updateSettings({ allowedDomains })}
-            />
-            <PolicyListEditor
-              title="Denied domains"
-              description="Hostnames always blocked without prompting."
-              placeholder="e.g. evil.example"
-              emptyText="No denied domains configured"
-              items={() => activeSettings().deniedDomains}
-              onSave={(deniedDomains) => void updateSettings({ deniedDomains })}
-            />
-            <PolicyListEditor
-              title="Allowed ports"
-              description="Restrict outbound proxy connections to these TCP ports (1-65535). Empty allows all ports."
-              placeholder="e.g. 443 or 3000"
-              emptyText="All ports allowed (no port filter configured)"
-              items={() => activeSettings().allowedPorts.map(String)}
-              onSave={(entries) => {
-                const parsed = parseAllowedPorts(entries);
-                if (!parsed) {
-                  ctx.toast.show({
-                    title: "Sandbox",
-                    description: `Invalid port in "${entries.join(", ")}" (must be integers from 1 to 65535)`,
-                    variant: "error",
-                    icon: "circle-exclamation",
-                  });
-                  return;
-                }
-                void updateSettings({ allowedPorts: parsed });
-              }}
-            />
-            <ctx.ui.SettingsRow
-              title="Allow local port binding"
-              description="Allow sandboxed processes to bind local TCP/UDP ports."
-            >
-              <ctx.ui.Switch
-                label="Allow local port binding"
-                hideLabel
-                checked={activeSettings().allowLocalBinding}
-                disabled={busy()}
-                onChange={(checked) => void updateSettings({ allowLocalBinding: checked })}
-              />
-            </ctx.ui.SettingsRow>
-            <ctx.ui.SettingsRow
-              title="Allow all Unix sockets"
-              description="Allow access to any local Unix domain socket."
-            >
-              <ctx.ui.Switch
-                label="Allow all Unix sockets"
-                hideLabel
-                checked={activeSettings().allowAllUnixSockets}
-                disabled={busy()}
-                onChange={(checked) => void updateSettings({ allowAllUnixSockets: checked })}
-              />
-            </ctx.ui.SettingsRow>
-            <PolicyListEditor
-              title="Allowed Unix sockets"
-              description="Specific Unix socket paths permitted inside the sandbox."
-              placeholder="e.g. /var/run/docker.sock"
-              emptyText="No Unix sockets configured"
-              items={() => activeSettings().allowUnixSockets}
-              onSave={(allowUnixSockets) => void updateSettings({ allowUnixSockets })}
-            />
-            <ctx.ui.SettingsRow
-              title="SSH proxy"
-              description="Proxy SSH traffic through the sandbox SOCKS5 proxy."
-            >
-              <ctx.ui.Switch
-                label="SSH proxy"
-                hideLabel
-                checked={activeSettings().sshProxy}
-                disabled={busy()}
-                onChange={(checked) => void updateSettings({ sshProxy: checked })}
-              />
-            </ctx.ui.SettingsRow>
-            <ctx.ui.SettingsRow
-              title="Allow SSH agent socket"
-              description="Forward SSH_AUTH_SOCK into the sandbox."
-            >
-              <ctx.ui.Switch
-                label="Allow SSH agent socket"
-                hideLabel
-                checked={activeSettings().allowSSHAgentSocket}
-                disabled={busy()}
-                onChange={(checked) => void updateSettings({ allowSSHAgentSocket: checked })}
-              />
-            </ctx.ui.SettingsRow>
-          </ctx.ui.SettingsSection>
-          <ctx.ui.SettingsSection title="Filesystem Policies">
-            <ctx.ui.SettingsRow
-              title="Enable filesystem sandbox"
-              description="Enforce OS-level filesystem rules in shell commands (turn off for unrestricted shell filesystem access)."
-            >
-              <ctx.ui.Switch
-                label="Enable filesystem sandbox"
-                hideLabel
-                checked={!activeSettings().filesystemDisabled}
-                disabled={busy()}
-                onChange={(checked) => void updateSettings({ filesystemDisabled: !checked })}
-              />
-            </ctx.ui.SettingsRow>
-            <PolicyListEditor
-              title="Allowed read paths"
-              description="Directories and globs readable without prompting."
-              placeholder="e.g. ~/.config or /opt/data"
-              emptyText="No allowed read paths configured"
-              items={() => activeSettings().allowRead}
-              onSave={(allowRead) => void updateSettings({ allowRead })}
-            />
-            <PolicyListEditor
-              title="Denied read paths"
-              description="Paths blocked from reading unless overridden by a more specific allowRead."
-              placeholder="e.g. ~/.ssh or /home"
-              emptyText="No denied read paths configured"
-              items={() => activeSettings().denyRead}
-              onSave={(denyRead) => void updateSettings({ denyRead })}
-            />
-            <PolicyListEditor
-              title="Allowed write paths"
-              description="Directories writable without prompting (also grants read access)."
-              placeholder="e.g. . or /tmp"
-              emptyText="No allowed write paths configured"
-              items={() => activeSettings().allowWrite}
-              onSave={(allowWrite) => void updateSettings({ allowWrite })}
-            />
-            <PolicyListEditor
-              title="Denied write paths"
-              description="Paths always blocked from writing (takes precedence over allowWrite)."
-              placeholder="e.g. .env or *.pem"
-              emptyText="No denied write paths configured"
-              items={() => activeSettings().denyWrite}
-              onSave={(denyWrite) => void updateSettings({ denyWrite })}
-            />
-            <ctx.ui.SettingsRow
-              title="Deny mandatory CWD dotfiles"
-              description="Block writes to .gitconfig, .bashrc, .mcp.json, etc. at project root."
-            >
-              <ctx.ui.Switch
-                label="Deny mandatory CWD dotfiles"
-                hideLabel
-                checked={activeSettings().denyMandatoryCwdFiles}
-                disabled={busy()}
-                onChange={(checked) => void updateSettings({ denyMandatoryCwdFiles: checked })}
-              />
-            </ctx.ui.SettingsRow>
-          </ctx.ui.SettingsSection>
+          {activeSettings().enabled ? (
+            <>
+              <ctx.ui.SettingsSection title="Network Policies">
+                <SettingsSwitchRow
+                  ui={ctx.ui}
+                  title="Enable network sandbox"
+                  description="Enforce network domain and socket rules (turn off for unrestricted network access)."
+                  checked={!activeSettings().networkDisabled}
+                  disabled={busy()}
+                  onChange={(checked) => void updateSettings({ networkDisabled: !checked })}
+                />
+                <PolicyListEditor
+                  title="Allowed domains"
+                  description="Hostnames and wildcards permitted without prompting."
+                  placeholder="e.g. api.github.com or *.npmjs.org"
+                  emptyText="No allowed domains configured"
+                  items={() => activeSettings().allowedDomains}
+                  onSave={(allowedDomains) => updateSettings({ allowedDomains })}
+                />
+                <PolicyListEditor
+                  title="Denied domains"
+                  description="Hostnames always blocked without prompting."
+                  placeholder="e.g. evil.example"
+                  emptyText="No denied domains configured"
+                  items={() => activeSettings().deniedDomains}
+                  onSave={(deniedDomains) => updateSettings({ deniedDomains })}
+                />
+                <PolicyListEditor
+                  title="Allowed ports"
+                  description="Restrict outbound proxy connections to these TCP ports (1-65535). Empty allows all ports."
+                  placeholder="e.g. 443 or 3000"
+                  emptyText="All ports allowed (no port filter configured)"
+                  items={() => activeSettings().allowedPorts.map(String)}
+                  onSave={(entries) => {
+                    const parsed = parseAllowedPorts(entries);
+                    if (!parsed) {
+                      ctx.toast.show({
+                        title: "Sandbox",
+                        description: `Invalid port in "${entries.join(", ")}" (must be integers from 1 to 65535)`,
+                        variant: "error",
+                        icon: "circle-exclamation",
+                      });
+                      return false;
+                    }
+                    return updateSettings({ allowedPorts: parsed });
+                  }}
+                />
+                <SettingsSwitchRow
+                  ui={ctx.ui}
+                  title="Allow local port binding"
+                  description="Allow sandboxed processes to bind local TCP/UDP ports."
+                  checked={activeSettings().allowLocalBinding}
+                  disabled={busy()}
+                  onChange={(checked) => void updateSettings({ allowLocalBinding: checked })}
+                />
+                <SettingsSwitchRow
+                  ui={ctx.ui}
+                  title="Allow all Unix sockets"
+                  description="Allow access to any local Unix domain socket."
+                  checked={activeSettings().allowAllUnixSockets}
+                  disabled={busy()}
+                  onChange={(checked) => void updateSettings({ allowAllUnixSockets: checked })}
+                />
+                <PolicyListEditor
+                  title="Allowed Unix sockets"
+                  description="Specific Unix socket paths permitted inside the sandbox."
+                  placeholder="e.g. /var/run/docker.sock"
+                  emptyText="No Unix sockets configured"
+                  items={() => activeSettings().allowUnixSockets}
+                  onSave={(allowUnixSockets) => updateSettings({ allowUnixSockets })}
+                />
+                <SettingsSwitchRow
+                  ui={ctx.ui}
+                  title="SSH proxy"
+                  description="Proxy SSH traffic through the sandbox SOCKS5 proxy."
+                  checked={activeSettings().sshProxy}
+                  disabled={busy()}
+                  onChange={(checked) => void updateSettings({ sshProxy: checked })}
+                />
+                <SettingsSwitchRow
+                  ui={ctx.ui}
+                  title="Allow SSH agent socket"
+                  description="Forward SSH_AUTH_SOCK into the sandbox."
+                  checked={activeSettings().allowSSHAgentSocket}
+                  disabled={busy()}
+                  onChange={(checked) => void updateSettings({ allowSSHAgentSocket: checked })}
+                />
+              </ctx.ui.SettingsSection>
+              <ctx.ui.SettingsSection title="Filesystem Policies">
+                <SettingsSwitchRow
+                  ui={ctx.ui}
+                  title="Enable filesystem sandbox"
+                  description="Enforce OS-level filesystem rules in shell commands (turn off for unrestricted shell filesystem access)."
+                  checked={!activeSettings().filesystemDisabled}
+                  disabled={busy()}
+                  onChange={(checked) => void updateSettings({ filesystemDisabled: !checked })}
+                />
+                <PolicyListEditor
+                  title="Allowed read paths"
+                  description="Directories and globs readable without prompting."
+                  placeholder="e.g. ~/.config or /opt/data"
+                  emptyText="No allowed read paths configured"
+                  items={() => activeSettings().allowRead}
+                  onSave={(allowRead) => updateSettings({ allowRead })}
+                />
+                <PolicyListEditor
+                  title="Denied read paths"
+                  description="Paths blocked from reading unless overridden by a more specific allowRead."
+                  placeholder="e.g. ~/.ssh or /home"
+                  emptyText="No denied read paths configured"
+                  items={() => activeSettings().denyRead}
+                  onSave={(denyRead) => updateSettings({ denyRead })}
+                />
+                <PolicyListEditor
+                  title="Allowed write paths"
+                  description="Directories writable without prompting (also grants read access)."
+                  placeholder="e.g. . or /tmp"
+                  emptyText="No allowed write paths configured"
+                  items={() => activeSettings().allowWrite}
+                  onSave={(allowWrite) => updateSettings({ allowWrite })}
+                />
+                <PolicyListEditor
+                  title="Denied write paths"
+                  description="Paths always blocked from writing (takes precedence over allowWrite)."
+                  placeholder="e.g. .env or *.pem"
+                  emptyText="No denied write paths configured"
+                  items={() => activeSettings().denyWrite}
+                  onSave={(denyWrite) => updateSettings({ denyWrite })}
+                />
+                <SettingsSwitchRow
+                  ui={ctx.ui}
+                  title="Deny mandatory CWD dotfiles"
+                  description="Block writes to .gitconfig, .bashrc, .mcp.json, etc. at project root."
+                  checked={activeSettings().denyMandatoryCwdFiles}
+                  disabled={busy()}
+                  onChange={(checked) => void updateSettings({ denyMandatoryCwdFiles: checked })}
+                />
+              </ctx.ui.SettingsSection>
+            </>
+          ) : null}
           <ctx.ui.SettingsSection title="Advanced & Config Files">
-            <PolicyListEditor
-              title="Ignored violations"
-              description="Suppress OS sandbox violation errors for specific commands and paths."
-              placeholder="e.g. git: /tmp/git-lock"
-              emptyText="No ignored violations configured"
-              items={() => activeSettings().ignoreViolations}
-              onSave={(ignoreViolations) => void updateSettings({ ignoreViolations })}
-            />
-            <ctx.ui.SettingsRow
-              title="Enable sandbox_request_access tool"
-              description="Expose sandbox_status and sandbox_request_access tools to the agent."
-            >
-              <ctx.ui.Switch
-                label="Enable sandbox_request_access tool"
-                hideLabel
-                checked={activeSettings().enableAccessRequestTool}
-                disabled={busy()}
-                onChange={(checked) => void updateSettings({ enableAccessRequestTool: checked })}
-              />
-            </ctx.ui.SettingsRow>
-            <ctx.ui.SettingsRow
+            {activeSettings().enabled ? (
+              <>
+                <PolicyListEditor
+                  title="Ignored violations"
+                  description="Suppress OS sandbox violation errors for specific commands and paths."
+                  placeholder="e.g. git: /tmp/git-lock"
+                  emptyText="No ignored violations configured"
+                  items={() => activeSettings().ignoreViolations}
+                  onSave={(ignoreViolations) => updateSettings({ ignoreViolations })}
+                />
+                <SettingsSwitchRow
+                  ui={ctx.ui}
+                  title="Enable sandbox_request_access tool"
+                  description="Expose sandbox_status and sandbox_request_access tools to the agent."
+                  checked={activeSettings().enableAccessRequestTool}
+                  disabled={busy()}
+                  onChange={(checked) => void updateSettings({ enableAccessRequestTool: checked })}
+                />
+              </>
+            ) : null}
+            <SettingsSwitchRow
+              ui={ctx.ui}
               title="Load project sandbox.json"
               description="Global-only setting: load per-project .opencode/sandbox.json overrides."
-            >
-              <ctx.ui.Switch
-                label="Load project sandbox.json"
-                hideLabel
-                checked={activeSettings().loadProjectConfig}
-                disabled={busy()}
-                onChange={(checked) => void updateSettings({ loadProjectConfig: checked })}
-              />
-            </ctx.ui.SettingsRow>
+              checked={activeSettings().loadProjectConfig}
+              disabled={busy()}
+              onChange={(checked) => void updateSettings({ loadProjectConfig: checked })}
+            />
             <ctx.ui.SettingsRow
-              title="Configuration files"
-              description={`Project: ${status().projectPath || ".opencode/sandbox.json"}`}
+              title="Global configuration"
+              description={status().globalPath || "~/.config/opencode/sandbox.json"}
             >
-              <div style={{ display: "flex", gap: "8px" }}>
-                {status().projectPath || ctx.sessions.current()?.directory ? (
-                  <ctx.ui.Button
-                    variant="neutral"
-                    onClick={() => openProjectConfig()}
-                  >
-                    Open project
-                  </ctx.ui.Button>
-                ) : null}
-                {status().globalPath ? (
-                  <ctx.ui.Button
-                    variant="neutral"
-                    onClick={() => ctx.links.open({ href: status().globalPath, exact: true })}
-                  >
-                    Open global
-                  </ctx.ui.Button>
-                ) : null}
-              </div>
+              {status().globalPath ? (
+                <ctx.ui.Button
+                  variant="neutral"
+                  onClick={() => void openGlobalConfig()}
+                >
+                  Open global
+                </ctx.ui.Button>
+              ) : null}
             </ctx.ui.SettingsRow>
           </ctx.ui.SettingsSection>
           {status().logExists ? (
@@ -1236,50 +1357,19 @@ export default Plugin.define({
             </ctx.ui.SettingsSection>
           ) : null}
           <ctx.ui.SettingsSection title="Links">
-            <ctx.ui.SettingsRow
-              title="GitHub repository"
-              description="Source code, releases, and documentation."
-            >
-              <ctx.ui.Button
-                variant="neutral"
-                icon="github"
-                onClick={() =>
-                  ctx.system.openExternal("https://github.com/bramvanoploo/opencode-sandbox")
-                }
-              >
-                Open GitHub
-              </ctx.ui.Button>
-            </ctx.ui.SettingsRow>
-            <ctx.ui.SettingsRow
-              title="Issue tracker"
-              description="Report bugs or request new features."
-            >
-              <ctx.ui.Button
-                variant="neutral"
-                icon="circle-exclamation"
-                onClick={() =>
-                  ctx.system.openExternal("https://github.com/bramvanoploo/opencode-sandbox/issues")
-                }
-              >
-                Open Issues
-              </ctx.ui.Button>
-            </ctx.ui.SettingsRow>
-            <ctx.ui.SettingsRow
-              title="npm package"
-              description="Published @bramvanoploo/opencode-sandbox package on npmjs."
-            >
-              <ctx.ui.Button
-                variant="neutral"
-                icon="cube"
-                onClick={() =>
-                  ctx.system.openExternal(
-                    "https://www.npmjs.com/package/@bramvanoploo/opencode-sandbox",
-                  )
-                }
-              >
-                Open npm
-              </ctx.ui.Button>
-            </ctx.ui.SettingsRow>
+            <For each={SANDBOX_LINKS}>
+              {(link) => (
+                <ctx.ui.SettingsRow title={link.title} description={link.description}>
+                  <ctx.ui.Button
+                    variant="neutral"
+                    icon={link.icon}
+                    onClick={() => ctx.system.openExternal(link.url)}
+                  >
+                    {link.label}
+                  </ctx.ui.Button>
+                </ctx.ui.SettingsRow>
+              )}
+            </For>
           </ctx.ui.SettingsSection>
         </ctx.ui.SettingsLayout>
       ),

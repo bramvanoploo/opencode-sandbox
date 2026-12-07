@@ -1,5 +1,5 @@
 import { type SandboxConfig } from "./config.js";
-import { allowsAllDomains } from "./policy.js";
+import { allowsAllDomains, hasGlobMeta } from "./policy.js";
 import { isLinuxOrAndroid, type SessionAllowances } from "./sandbox-runtime.js";
 
 export function getAllDomainsWarning(config: SandboxConfig): string | undefined {
@@ -12,23 +12,22 @@ export function getAllDomainsWarning(config: SandboxConfig): string | undefined 
   );
 }
 
-const hasGlob = (p: string) => /[*?[\]]/.test(p);
-
 /**
  * Linux bwrap silently drops glob allowWrite/denyWrite entries (the runtime
  * only expands read globs). Warn about every glob in effect, built-in
  * defaults included: the stock denyWrite globs (.env.*, *.pem, *.key) are
  * unenforced on Linux and must not be hidden from the user.
  */
+const getGlobs = (config: SandboxConfig, key: "allowWrite" | "denyWrite") =>
+  (config.filesystem?.[key] ?? []).filter(hasGlobMeta);
+
 export function getLinuxUnenforcedGlobsWarning(
   config: SandboxConfig,
   platform: NodeJS.Platform = process.platform,
 ): string | undefined {
   if (!isLinuxOrAndroid(platform)) return undefined;
-  const globsFor = (key: "allowWrite" | "denyWrite") =>
-    (config.filesystem?.[key] ?? []).filter(hasGlob);
   const parts = (["allowWrite", "denyWrite"] as const)
-    .map((key) => ({ key, globs: globsFor(key) }))
+    .map((key) => ({ key, globs: getGlobs(config, key) }))
     .filter(({ globs }) => globs.length > 0)
     .map(({ key, globs }) => `filesystem.${key}: ${globs.join(", ")}`);
   if (parts.length === 0) return undefined;
@@ -97,7 +96,7 @@ export function formatSandboxConfiguration(
     "",
     "Note: ALL reads are prompted unless the path is in allowRead or allowWrite.",
     "Note: allowWrite also grants read access to the same path.",
-    "Note: denyRead is not a hard-block — granting a prompt adds to allowRead, overriding denyRead.",
+    "Note: denyRead is a hard-block inside allowed paths when more specific than allowRead; outside allowed paths, reads still prompt.",
     "Note: denyWrite takes PRECEDENCE over allowWrite and is never prompted.",
   ].join("\n");
 }

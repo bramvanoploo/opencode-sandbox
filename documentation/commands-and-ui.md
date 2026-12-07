@@ -18,10 +18,10 @@
 
 ## OpenCode Desktop Integration
 
-- **Composer Pill**: displays `Sandbox`, `Read-only`, or `Sandbox off` (plus `· N temp` when session grants are active) with quick actions to toggle sandboxing, toggle read-only mode, clear session grants, view rules & status, open the activity log, open Settings, or open project/global `sandbox.json`.
-- **Titlebar Button**: lock pill showing active/busy state that toggles the sandbox on click.
+- **Composer Pill**: displays `Sandbox`, `Read-only`, or `Sandbox off` (plus `· N temp` when session grants are active) with quick actions to toggle sandboxing, toggle read-only mode, clear session grants, view rules & status, open the activity log, open Settings, or open project/global `sandbox.json` (can be hidden via `showBubble: false`).
+- **Titlebar Button**: lock pill showing active/busy state that toggles the sandbox on click (can be hidden via `showHeaderButton: false`).
 - **Status & Activity Log Dialog**: shows active rules and a filterable **Activity Log** tab (`All`, `Allowed`, `Blocked`, `Shell`, keyword search, **Open log file**, **Clear log**) backed by the bounded log file, with **Refresh**, **Read-only**, **Clear grants**, **Enable/Disable**, and **Close** actions.
-- **Settings Page (`Settings → Sandbox`)**: configure global `sandbox.json` runtime options (`Enable sandbox`, `Enable network sandbox`, `Enable filesystem sandbox`, `Sandbox user shell`, `Persist Allow always to` with `Session only` default or `Global`), manage `Allowed domains`, `Denied domains`, `Allowed ports`, Unix sockets, read/write rules, and `Ignore violations`, inspect/filter the **Activity Log** (shown once a log file exists) by category or keyword, and open config/log files.
+- **Settings Page (`Settings → Sandbox`)**: configure global `sandbox.json` runtime options (`Enable sandbox`, `Enable network sandbox`, `Enable filesystem sandbox`, `Sandbox user shell`, `Persist Allow always to` with `Session only` default or `Global`, `Show prompt bubble`, `Show header toggle button`, `Load project sandbox.json`), manage `Allowed domains`, `Denied domains`, `Allowed ports`, Unix sockets, read/write rules, and `Ignored violations`, inspect/filter the **Activity Log** (shown once a log file exists) by category or keyword, open global config/log files, and access repository/npm **Links**.
 - **Command Palette & Shortcut**: `Alt+S` toggles the sandbox; commands are registered for toggle, read-only mode, clear session grants, status & audit log, activity log, and settings.
 
 ## Startup & Optional Agent Tools

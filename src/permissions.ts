@@ -452,6 +452,13 @@ export class PermissionCoordinator {
           cancelledPromise,
         ]);
 
+        if (reply === "reject") {
+          this.recordAudit(kind, target, "rejected");
+          throw new ToolError({
+            message: `Sandbox: ${kind} access to "${target}" was rejected.`,
+          });
+        }
+
         if (reply === "always") {
           const scope = latestConfig.persistAlwaysTo ?? "session";
           await this.grantAllowance(kind, target, scope, latestConfig);
@@ -557,18 +564,86 @@ export class PermissionCoordinator {
     return domains;
   }
 
+  /**
+   * Shared domain+port policy check used by webfetch, shell pre-checks, and the
+   * OS sandbox askCallback so all three enforce identical allowedPorts,
+   * deniedDomains, and effective allowedDomains rules.
+   */
+  evaluateDomainAccess(
+    domain: string,
+    port: number | undefined,
+    config: SandboxConfig,
+  ):
+    | { decision: "allow"; target: string; detail: string }
+    | { decision: "deny"; target: string; rule: "allowedPorts" | "deniedDomains"; detail: string }
+    | { decision: "prompt"; target: string } {
+    const ports = config.network?.allowedPorts ?? [];
+    const target = port !== undefined ? `${domain}:${port}` : domain;
+    if (ports.length > 0 && (port === undefined || !ports.includes(port))) {
+      return {
+        decision: "deny",
+        target: `${domain}:${port ?? "unknown"}`,
+        rule: "allowedPorts",
+        detail: `port ${port ?? "unknown"} not in allowedPorts`,
+      };
+    }
+    if (domainIsAllowed(domain, config.network?.deniedDomains ?? [])) {
+      return {
+        decision: "deny",
+        target: domain,
+        rule: "deniedDomains",
+        detail: "deniedDomains",
+      };
+    }
+    const effective = this.effectiveAllowances(config);
+    if (domainIsAllowed(domain, effective.domains)) {
+      return {
+        decision: "allow",
+        target,
+        detail: ports.length > 0 ? "allowedPorts" : "allowedDomains",
+      };
+    }
+    return { decision: "prompt", target: domain };
+  }
+
   async enforceCommandDomains(
     command: string,
     config: SandboxConfig,
     meta: ToolCallMeta,
   ): Promise<void> {
     if (!this.isInitializedFn() || config.network?.disabled || !command) return;
-    const domains = this.enforceDeniedDomains(command, config);
+    const ports = config.network?.allowedPorts ?? [];
+    const domains = extractDomainsFromCommand(command);
+    // Extract explicit/default ports from literal URLs when allowedPorts is active.
+    const urlPorts = new Map<string, number>();
+    if (ports.length > 0) {
+      const urlMatches = command.match(/https?:\/\/[^\s'"()`;,]+/gi) ?? [];
+      for (const rawUrl of urlMatches) {
+        try {
+          const parsed = new URL(rawUrl);
+          const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+          const p = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
+          if (host && Number.isInteger(p) && !urlPorts.has(host)) urlPorts.set(host, p);
+        } catch {
+          // Ignore malformed literal URLs.
+        }
+      }
+    }
     for (const domain of domains) {
-      if (!domainIsAllowed(domain, this.effectiveAllowances(config).domains)) {
+      const port = urlPorts.get(domain);
+      const outcome = this.evaluateDomainAccess(domain, port, config);
+      if (outcome.decision === "deny") {
+        if (outcome.rule === "allowedPorts") {
+          this.recordDeniedNetwork(outcome.target, outcome.detail);
+        } else {
+          this.recordAudit("domain", outcome.target, "denied", outcome.detail);
+        }
+        throw sandboxDenyError("network", outcome.target, outcome.rule, this.defaultCwd);
+      }
+      if (outcome.decision === "prompt") {
         await this.assertSandboxPermission({ kind: "domain", target: domain, meta });
       } else {
-        this.recordAudit("domain", domain, "allowed", "allowedDomains");
+        this.recordAudit("domain", domain, "allowed", outcome.detail);
       }
     }
   }
@@ -581,27 +656,19 @@ export class PermissionCoordinator {
     meta: ToolCallMeta,
   ): Promise<void> {
     if (!this.isInitializedFn() || config.network?.disabled || !domain) return;
-    // Port parity with the sandbox ask callback: when allowedPorts is
-    // configured, only those ports are reachable — webfetch included.
-    const ports = config.network?.allowedPorts ?? [];
-    if (ports.length > 0 && (port === undefined || !ports.includes(port))) {
-      const target = `${domain}:${port ?? "unknown"}`;
-      this.recordDeniedNetwork(target, `port ${port ?? "unknown"} not in allowedPorts`);
-      throw sandboxDenyError("network", target, "allowedPorts", this.defaultCwd);
+    const outcome = this.evaluateDomainAccess(domain, port, config);
+    if (outcome.decision === "deny") {
+      if (outcome.rule === "allowedPorts") {
+        this.recordDeniedNetwork(outcome.target, outcome.detail);
+      } else {
+        this.recordAudit("domain", outcome.target, "denied", outcome.detail);
+      }
+      throw sandboxDenyError("network", outcome.target, outcome.rule, this.defaultCwd);
     }
-    if (domainIsAllowed(domain, config.network?.deniedDomains ?? [])) {
-      this.recordAudit("domain", domain, "denied", "deniedDomains");
-      throw sandboxDenyError("network", domain, "deniedDomains", this.defaultCwd);
-    }
-    if (!domainIsAllowed(domain, this.effectiveAllowances(config).domains)) {
+    if (outcome.decision === "prompt") {
       await this.assertSandboxPermission({ kind: "domain", target: domain, meta });
     } else {
-      this.recordAudit(
-        "domain",
-        port ? `${domain}:${port}` : domain,
-        "allowed",
-        "allowedDomains",
-      );
+      this.recordAudit("domain", outcome.target, "allowed", outcome.detail);
     }
   }
 
@@ -649,7 +716,7 @@ export class PermissionCoordinator {
     const sessionCwd = this.getSessionCwdFn(input.meta.sessionID);
     const target =
       input.kind === "domain"
-        ? input.target.trim()
+        ? input.target.trim().toLowerCase().replace(/\.+$/, "")
         : canonicalizePath(input.target, sessionCwd);
     const config = this.getConfigFn();
     const effective = this.effectiveAllowances(config);
@@ -662,6 +729,13 @@ export class PermissionCoordinator {
     }
 
     if (KIND_DESCRIPTORS[input.kind].isExplicitlyDenied(target, config, this.defaultCwd, effective)) {
+      const rule =
+        input.kind === "domain"
+          ? "deniedDomains"
+          : input.kind === "read"
+            ? "denyRead"
+            : "denyWrite";
+      this.recordAudit(input.kind, target, "denied", rule);
       throw new ToolError({
         message: `Sandbox: ${input.kind} access to "${target}" is explicitly denied.`,
       });

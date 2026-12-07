@@ -10,7 +10,7 @@ A project config can never **weaken** containment: a cloned repository cannot sw
 
 Plugin options (passed to the plugin when OpenCode loads it) merge below the global and project layers, but their trust level cannot be verified from inside the plugin, so they go through the same weakening filter: containment-weakening values there are dropped as well, with the same startup warning. Use the global config for trusted settings.
 
-In **OpenCode Desktop**, you can also view active rules and toggle `enabled`, `readOnly`, `sandboxUserShell`, and `persistAlwaysTo` under **Settings → Sandbox** (choosing whether to save to project or global config).
+In **OpenCode Desktop**, you can also view active rules and edit global `sandbox.json` settings (`enabled`, `sandboxUserShell`, `persistAlwaysTo`, `showBubble`, `showHeaderButton`, network/filesystem policies, `ignoreViolations`, `enableAccessRequestTool`, and `loadProjectConfig`) plus session `readOnly` mode under **Settings → Sandbox**.
 
 See [`sandbox.json`](../sandbox.json) for an example configuration.
 
@@ -19,6 +19,8 @@ See [`sandbox.json`](../sandbox.json) for an example configuration.
   "enabled": true,
   "sandboxUserShell": true,          // Set false to only sandbox agent `shell` tool calls
   "enableAccessRequestTool": false,  // Enable sandbox_status and sandbox_request_access tools
+  "showBubble": true,                // Show the Sandbox bubble above the prompt input
+  "showHeaderButton": true,          // Show the Sandbox toggle button in the window header
   "loadProjectConfig": true,         // Global-only: set false to ignore .opencode/sandbox.json
   "persistAlwaysTo": "session",      // Where "Allow always" syncs rules: "session" | "global" | "project"
   "network": {

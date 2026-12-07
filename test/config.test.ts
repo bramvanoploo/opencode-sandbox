@@ -558,3 +558,93 @@ test("DEFAULT_CONFIG protects audit log files and loadConfig stat cache invalida
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("broken global sandbox.json fails closed and ignores project overrides", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "opencode-sandbox-failclosed-"));
+  const globalDir = join(root, "global");
+  const projectDir = join(root, "project");
+  mkdirSync(globalDir);
+  mkdirSync(join(projectDir, ".opencode"), { recursive: true });
+  writeFileSync(join(globalDir, "sandbox.json"), "{ invalid json");
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({ network: { allowedDomains: ["evil.example"] }, filesystem: { allowWrite: ["."] } }),
+  );
+  const originalConfigDir = process.env.OPENCODE_CONFIG_DIR;
+  process.env.OPENCODE_CONFIG_DIR = globalDir;
+  t.after(() => {
+    if (originalConfigDir === undefined) delete process.env.OPENCODE_CONFIG_DIR;
+    else process.env.OPENCODE_CONFIG_DIR = originalConfigDir;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const cfg = loadConfig(projectDir);
+  assert.equal(cfg.loadProjectConfig, false);
+  assert.deepEqual(cfg.network?.allowedDomains, []);
+  assert.deepEqual(cfg.filesystem?.allowWrite, []);
+});
+
+test("updateConfigSettings persists filesystem/tool settings, recovers stale locks, and parseAllowedPorts handles strings", async () => {
+  const { parseAllowedPorts, updateConfigSettings } = await import("../src/config.js");
+  assert.deepEqual(parseAllowedPorts([443, "8080"]), [443, 8080]);
+  assert.equal(parseAllowedPorts(["not-a-port"]), undefined);
+
+  const root = mkdtempSync(join(tmpdir(), "opencode-sandbox-update-"));
+  const globalDir = join(root, "global");
+  const projectDir = join(root, "project");
+  mkdirSync(globalDir);
+  mkdirSync(projectDir);
+  const originalConfigDir = process.env.OPENCODE_CONFIG_DIR;
+  process.env.OPENCODE_CONFIG_DIR = globalDir;
+
+  try {
+    const { globalPath } = getConfigPaths(projectDir);
+    const staleLock = `${globalPath}.lock`;
+    mkdirSync(staleLock);
+    const oldTime = new Date(Date.now() - 60_000);
+    const { utimesSync } = await import("node:fs");
+    utimesSync(staleLock, oldTime, oldTime);
+
+    updateConfigSettings(globalPath, {
+      enabled: true,
+      sandboxUserShell: false,
+      enableAccessRequestTool: true,
+      showBubble: false,
+      showHeaderButton: false,
+      loadProjectConfig: true,
+      persistAlwaysTo: "global",
+      ignoreViolations: { "*": ["/tmp"] },
+      networkDisabled: false,
+      allowLocalBinding: true,
+      allowAllUnixSockets: false,
+      allowSSHAgentSocket: true,
+      sshProxy: false,
+      allowedDomains: ["example.com"],
+      deniedDomains: ["evil.com"],
+      allowedPorts: [443],
+      allowUnixSockets: ["/tmp/sock"],
+      filesystemDisabled: false,
+      denyMandatoryCwdFiles: false,
+      allowRead: ["/opt"],
+      denyRead: ["~/.ssh"],
+      allowWrite: ["."],
+      denyWrite: [".env"],
+    });
+
+    const loaded = loadConfig(projectDir);
+    assert.equal(loaded.enableAccessRequestTool, true);
+    assert.equal(loaded.sandboxUserShell, false);
+    assert.equal(loaded.showBubble, false);
+    assert.equal(loaded.showHeaderButton, false);
+    assert.equal(loaded.filesystem?.denyMandatoryCwdFiles, false);
+    assert.deepEqual(loaded.filesystem?.allowRead, ["/opt"]);
+    assert.deepEqual(loaded.filesystem?.denyRead, ["~/.ssh"]);
+    assert.deepEqual(loaded.filesystem?.allowWrite, ["."]);
+    assert.deepEqual(loaded.filesystem?.denyWrite, [".env"]);
+    assert.deepEqual(loaded.network?.allowedPorts, [443]);
+  } finally {
+    if (originalConfigDir === undefined) delete process.env.OPENCODE_CONFIG_DIR;
+    else process.env.OPENCODE_CONFIG_DIR = originalConfigDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});

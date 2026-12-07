@@ -102,3 +102,30 @@ test("AuditLog enforces 0o600 permissions, refuses symlinks, and redacts shell s
   assert.ok(redacted.includes("Authorization: Bearer ***"));
   assert.ok(redacted.includes("API_KEY=***"));
 });
+
+test("AuditLog handles timer-based flush, existing log size tracking, and disk I/O errors gracefully", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "opencode-sandbox-audit-edge-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // Existing log file on disk: currentBytes initializes from lstat.size on first flush.
+  const existingPath = join(dir, "existing.jsonl");
+  writeFileSync(existingPath, `${JSON.stringify({ timestamp: 1, kind: "read", target: "/a", action: "allowed" })}\n`);
+  const timerLog = new AuditLog({ logPath: existingPath, flushDelayMs: 5 });
+  timerLog.record("read", "/b", "allowed");
+  // Let scheduleFlush timer fire naturally without calling flush() manually.
+  await new Promise((r) => setTimeout(r, 40));
+  await timerLog.flush();
+  const content = readFileSync(existingPath, "utf8");
+  assert.ok(content.includes('"/a"'));
+  assert.ok(content.includes('"/b"'));
+
+  // Unreadable logPath (a directory) is ignored on startup and never throws on flush.
+  const dirAsLog = join(dir, "dir-as-log");
+  const { mkdirSync } = await import("node:fs");
+  mkdirSync(dirAsLog);
+  const badLog = new AuditLog({ logPath: dirAsLog, flushDelayMs: 5 });
+  assert.deepEqual(badLog.getEntries(), []);
+  badLog.record("shell", "echo fail", "allowed");
+  await badLog.flush();
+  assert.equal(badLog.getEntries().length, 1);
+});

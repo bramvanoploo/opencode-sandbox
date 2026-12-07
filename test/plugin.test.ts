@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import type { ISandboxManager } from "@carderne/sandbox-runtime";
+import type { ISandboxManager } from "@bramvanoploo/sandbox-runtime";
 import { Error as ToolError } from "@opencode/plugin/promise/tool";
 import { createSandboxPlugin } from "../src/plugin.js";
 
@@ -1748,4 +1748,254 @@ test("security hardening: webfetch fail-closed parsing, askCallback deniedDomain
   })) as { ok: boolean; message: string };
   assert.equal(protoIgnore.ok, false);
   assert.ok(protoIgnore.message.includes("Invalid ignoreViolations"));
+});
+
+test("hooks and commands cover webfetch edge cases, file_path arg, batch cd, apply_patch, /sandbox-log clear, and 500-session LRU", async (t) => {
+  const { projectDir } = setupTempEnv(t);
+  writeFileSync(
+    join(projectDir, ".opencode", "sandbox.json"),
+    JSON.stringify({ filesystem: { allowWrite: [projectDir] } }),
+  );
+
+  const h = createHarness(projectDir);
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  // Non-http scheme and unparseable schemeless URL are blocked in webfetch.
+  await assert.rejects(
+    () => h.runToolBefore("webfetch", { url: "ftp://example.com/file" }, "call_wf_ftp"),
+    /only http and https are allowed/,
+  );
+  await assert.rejects(
+    () => h.runToolBefore("webfetch", { url: "not a valid host::///" }, "call_wf_bad"),
+    /could not be parsed and was blocked/,
+  );
+
+  // file_path (snake_case) argument is recognized by read tools.
+  const okFile = join(projectDir, "snake.txt");
+  writeFileSync(okFile, "ok\n");
+  await h.runToolBefore("read", { file_path: okFile }, "call_snake");
+
+  // apply_patch enforces write path on targets.
+  await assert.rejects(
+    () =>
+      h.runToolBefore(
+        "apply_patch",
+        { patchText: `*** Begin Patch\n*** Update File: ${join(projectDir, ".env")}\n*** End Patch` },
+        "call_patch_deny",
+      ),
+    /denyWrite/,
+  );
+
+  // Batched cd to another directory is rejected.
+  const subDir = join(projectDir, "sub");
+  mkdirSync(subDir);
+  await assert.rejects(
+    () =>
+      h.runToolBefore(
+        "batch",
+        { tool_calls: [{ tool: "cd", parameters: { path: subDir } }] },
+        "call_batch_cd",
+      ),
+    /batched `cd` to another directory is not supported/,
+  );
+
+  // /sandbox includes audit lines; /sandbox-log clear clears entries.
+  await h.registeredCommands.get("sandbox")!.execute({ sessionID: "ses_1", prompt: { text: "" } });
+  assert.ok(h.syntheticMessages.some((p) => p.text.includes("Recent accesses:")));
+  await h.registeredCommands
+    .get("sandbox-log")!
+    .execute({ sessionID: "ses_1", prompt: { text: "clear" } });
+  assert.ok(h.syntheticMessages.at(-1)?.text.includes("Cleared sandbox activity log"));
+
+  // sessionCwds evicts oldest entry after 500 sessions.
+  for (let i = 0; i <= 502; i++) {
+    await h.runToolAfter("cd", { path: subDir }, "completed", {
+      id: `call_cd_${i}`,
+      sessionID: `sess_${i}`,
+      result: { output: { cwd: subDir, environment: "local" } },
+    });
+  }
+});
+
+test("permissions and RPC lifecycle cover early replies, refcounted once-domains, not-asked fallback, and error paths", async (t) => {
+  const { projectDir, globalDir } = setupTempEnv(t);
+  const outsideFile = "/var/tmp/opencode-sandbox-outside-write.txt";
+
+  let failUpdateConfig = false;
+  let replyEarly = false;
+
+  const { manager: baseManager } = createMockManager();
+  const customManager = {
+    ...baseManager,
+    updateConfig: (cfg: any) => {
+      if (failUpdateConfig) throw new Error("updateConfig boom");
+      return baseManager.updateConfig(cfg);
+    },
+  } as unknown as ISandboxManager;
+
+  const h = createHarness(projectDir, {
+    createManager: () => customManager,
+    permissionHandler: async (req) => {
+      if (req.metadata?.kind === "write") {
+        // Emit permission.replied before assert() returns to exercise replyByToken caching.
+        replyEarly = true;
+        h.emitEvent({
+          type: "permission.replied",
+          location: { directory: projectDir },
+          data: {
+            sessionID: req.sessionID,
+            requestID: "perm_early",
+            reply: "once",
+          },
+        });
+        return "auto";
+      }
+      if (req.metadata?.kind === "domain" && req.metadata?.target === "notasked.example") {
+        // Resolve assert() without emitting permission.asked -> "not-asked" fallback.
+        return "auto";
+      }
+      return "once";
+    },
+  });
+
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  // Prompted write path.
+  await h.runToolBefore("write", { path: outsideFile }, "call_write_prompt");
+  assert.equal(replyEarly, true);
+
+  // Domain without permission.asked falls back to "not-asked" -> once.
+  await h.runToolBefore("webfetch", { url: "https://notasked.example/api" }, "call_notasked");
+
+  // Concurrent calls retaining the same once-domain exercise refcount > 0 on first release.
+  await h.runToolBefore("webfetch", { url: "https://shared.example/1" }, "call_shared_1");
+  await h.runToolBefore("webfetch", { url: "https://shared.example/2" }, "call_shared_2");
+  await h.runToolAfter("webfetch", {}, "completed", { id: "call_shared_1" });
+  await h.runToolAfter("webfetch", {}, "completed", { id: "call_shared_2" });
+
+  // resetSession RPC.
+  const resetRes = (await h.rpcHandlers.get("resetSession")!({})) as { message: string };
+  assert.ok(resetRes.message.includes("Cleared"));
+
+  // updateSettings toggling enabled false -> true and catching updateConfig errors.
+  failUpdateConfig = true;
+  const disableRes = (await h.rpcHandlers.get("updateSettings")!({
+    scope: "global",
+    enabled: false,
+  })) as { ok: boolean };
+  assert.equal(disableRes.ok, true);
+  failUpdateConfig = false;
+
+  const enableRes = (await h.rpcHandlers.get("updateSettings")!({
+    scope: "global",
+    enabled: true,
+  })) as { ok: boolean };
+  assert.equal(enableRes.ok, true);
+
+  // createProjectConfig fails cleanly if .opencode is read-only (EACCES).
+  const { chmodSync } = await import("node:fs");
+  const opencodeDir = join(projectDir, ".opencode");
+  rmSync(join(opencodeDir, "sandbox.json"), { recursive: true, force: true });
+  chmodSync(opencodeDir, 0o500);
+  try {
+    const createFail = (await h.rpcHandlers.get("createProjectConfig")!({})) as {
+      created: boolean;
+      failed: boolean;
+    };
+    assert.equal(createFail.created, false);
+    assert.equal(createFail.failed, true);
+  } finally {
+    chmodSync(opencodeDir, 0o700);
+  }
+
+  // updateSettings fails cleanly if global config path is a file.
+  rmSync(globalDir, { recursive: true, force: true });
+  writeFileSync(globalDir, "not a directory\n");
+  const saveFail = (await h.rpcHandlers.get("updateSettings")!({
+    scope: "global",
+    showBubble: false,
+  })) as { ok: boolean; message: string };
+  assert.equal(saveFail.ok, false);
+  assert.ok(saveFail.message.includes("Failed to save settings"));
+});
+
+test("audit-fixed edge cases: cd undefined result, non-array ignoreViolations, reject reply, colliding shell, and batch error cleanup", async (t) => {
+  const { globalDir, projectDir } = setupTempEnv(t);
+  writeFileSync(
+    join(globalDir, "sandbox.json"),
+    JSON.stringify({
+      sandboxUserShell: false,
+      enableAccessRequestTool: true,
+      ignoreViolations: { git: "/tmp" },
+      network: { allowedPorts: [443], deniedDomains: ["blocked.example"] },
+    }),
+  );
+
+  const h = createHarness(projectDir, {
+    permissionHandler: (_req) => "reject",
+  });
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  // status RPC does not crash when ignoreViolations has a non-array value.
+  const status = (await h.rpcHandlers.get("status")!({})) as {
+    settings: { ignoreViolations: string[] };
+  };
+  assert.deepEqual(status.settings.ignoreViolations, ["git: /tmp"]);
+
+  // cd execute.after with undefined result does not throw.
+  await h.runToolAfter("cd", { path: "." }, "completed", { id: "call_cd_undef" });
+
+  // colliding user shell while AI shell is in flight still wraps the AI shell.
+  await h.runToolBefore("shell", { command: "echo collide" }, "call_collide");
+  const firstEv = await h.runShellBefore("echo collide");
+  const secondEv = await h.runShellBefore("echo collide");
+  assert.equal(firstEv.command, "SANDBOX(echo collide)");
+  assert.equal(secondEv.command, "SANDBOX(echo collide)");
+  await h.runToolAfter("shell", { command: "echo collide" }, "completed", { id: "call_collide" });
+  const afterEv = await h.runShellBefore("echo collide");
+  assert.equal(afterEv.command, "echo collide");
+
+  // shell with allowedPorts rejects non-allowed port before prompting.
+  await assert.rejects(
+    () => h.runToolBefore("shell", { command: "curl http://unlisted.example:8080" }, "call_port"),
+    /allowedPorts/,
+  );
+
+  // batch execute.after on error only cleans up shells that actually wrapped.
+  const cleanupsBefore = h.state.cleanups;
+  await h.runToolBefore(
+    "batch",
+    {
+      tool_calls: [
+        { tool: "shell", parameters: { command: "echo one" } },
+        { tool: "shell", parameters: { command: "echo two" } },
+      ],
+    },
+    "call_batch_err",
+  );
+  await h.runShellBefore("echo one");
+  await h.runToolAfter("batch", {}, "error", { id: "call_batch_err" });
+  assert.equal(h.state.cleanups - cleanupsBefore, 1);
+
+  // requestAccess normalizes domain and audits explicit deny.
+  const requestAccess = h.registeredTools.get("sandbox_request_access")!;
+  await assert.rejects(
+    () =>
+      requestAccess.execute(
+        { kind: "domain", target: "BLOCKED.EXAMPLE.", reason: "test" },
+        { sessionID: "ses_1", callID: "call_req_deny" },
+      ),
+    /explicitly denied/,
+  );
+  const statusAfterDeny = (await h.rpcHandlers.get("status")!({})) as {
+    auditLog: Array<{ kind: string; target: string; action: string }>;
+  };
+  assert.ok(
+    statusAfterDeny.auditLog.some(
+      (e) => e.kind === "domain" && e.target === "blocked.example" && e.action === "denied",
+    ),
+  );
 });

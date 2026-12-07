@@ -1,4 +1,4 @@
-import type { ISandboxManager } from "@carderne/sandbox-runtime";
+import type { ISandboxManager } from "@bramvanoploo/sandbox-runtime";
 import type { Context as PluginContext } from "@opencode/plugin/promise/plugin";
 import { Error as ToolError } from "@opencode/plugin/promise/tool";
 
@@ -13,6 +13,7 @@ export type NotifyVariant = "info" | "success" | "warning" | "error";
 export interface SandboxHooksRuntime {
   readonly permissions: PermissionCoordinator;
   readonly sandboxManager: ISandboxManager;
+  readonly platform: NodeJS.Platform;
   readonly nodeVersion: string;
   readonly sessionCwds: Map<string, string>;
   readonly pendingToolShellQueue: Array<{ id: string; cwd: string; command: string }>;
@@ -21,7 +22,7 @@ export interface SandboxHooksRuntime {
   isReadOnly(): boolean;
   getConfig(): SandboxConfig;
   getSessionCwd(sessionID?: string): string;
-  consumePendingToolShell(cwd: string, command: string): boolean;
+  consumePendingToolShell(cwd: string, command: string): string | undefined;
   emitNotify(variant: NotifyVariant, message: string, title?: string): Promise<void>;
   enableSandbox(setProxyEnvironment: boolean): Promise<{ ok: boolean; message: string }>;
   disableSandbox(): Promise<{ ok: boolean; message: string }>;
@@ -477,6 +478,9 @@ async function enforceToolCall(
 }
 
 export async function registerExecutionHooks(ctx: PluginContext, rt: SandboxHooksRuntime) {
+  const activeBatchCalls = new Set<string>();
+  const wrappedBatchShells = new Map<string, number>();
+
   const toolBeforeReg = await ctx.tool.hook("execute.before", async (event) => {
     if (!rt.isEnabled()) return;
     const config = rt.getConfig();
@@ -493,6 +497,7 @@ export async function registerExecutionHooks(ctx: PluginContext, rt: SandboxHook
     if (toolName === "batch") {
       // Nested calls bypass execute.before, so re-apply the same policy here.
       const calls = batchToolCalls(event.input);
+      activeBatchCalls.add(event.id);
       try {
         for (const call of calls) {
           if (!call || typeof call !== "object") continue;
@@ -507,6 +512,8 @@ export async function registerExecutionHooks(ctx: PluginContext, rt: SandboxHook
           await enforceToolCall(rt, config, name, nested.parameters, sessionCwd, meta, true);
         }
       } catch (error) {
+        activeBatchCalls.delete(event.id);
+        wrappedBatchShells.delete(event.id);
         dropQueuedToolShells(rt.pendingToolShellQueue, event.id);
         await rt.permissions.releaseOnceDomains(event.id);
         throw error;
@@ -521,7 +528,7 @@ export async function registerExecutionHooks(ctx: PluginContext, rt: SandboxHook
 
   const toolAfterReg = await ctx.tool.hook("execute.after", async (event) => {
     if (event.tool === "cd" && event.status === "completed") {
-      const out = event.result.output as
+      const out = event.result?.output as
         | { cwd?: string | null; environment?: string | null }
         | undefined;
       if (out && typeof out === "object") {
@@ -567,16 +574,23 @@ export async function registerExecutionHooks(ctx: PluginContext, rt: SandboxHook
       if (event.tool === "batch") {
         dropQueuedToolShells(rt.pendingToolShellQueue, event.id);
         // Nested shells never fire execute.after, but shell.hook wrapped them
-        // and each wrap bumps the runtime's cleanup counter; release one per
-        // nested shell or ghost-file cleanup stays deferred for the process.
-        let nestedShells = 0;
-        for (const call of batchToolCalls(event.input)) {
-          if (!call || typeof call !== "object") continue;
-          const nestedTool = (call as { tool?: unknown }).tool;
-          if (typeof nestedTool === "string" && SHELL_TOOLS.has(nestedTool)) nestedShells++;
+        // and each wrap bumps the runtime's cleanup counter; on error/abort
+        // release only the nested shells that actually ran wrapShellCommand.
+        const wrappedCount = wrappedBatchShells.get(event.id) ?? 0;
+        activeBatchCalls.delete(event.id);
+        wrappedBatchShells.delete(event.id);
+        let cleanupCount = wrappedCount;
+        if (event.status === "completed") {
+          let nestedShells = 0;
+          for (const call of batchToolCalls(event.input)) {
+            if (!call || typeof call !== "object") continue;
+            const nestedTool = (call as { tool?: unknown }).tool;
+            if (typeof nestedTool === "string" && SHELL_TOOLS.has(nestedTool)) nestedShells++;
+          }
+          cleanupCount = Math.max(wrappedCount, nestedShells);
         }
         if (rt.isInitialized()) {
-          for (let i = 0; i < nestedShells; i++) rt.sandboxManager.cleanupAfterCommand();
+          for (let i = 0; i < cleanupCount; i++) rt.sandboxManager.cleanupAfterCommand();
         }
       }
       await rt.permissions.releaseOnceDomains(event.id);
@@ -584,7 +598,8 @@ export async function registerExecutionHooks(ctx: PluginContext, rt: SandboxHook
   });
 
   const shellHookReg = await ctx.shell.hook("create.before", async (event) => {
-    const wasToolShell = rt.consumePendingToolShell(event.cwd, event.command);
+    const toolCallID = rt.consumePendingToolShell(event.cwd, event.command);
+    const wasToolShell = toolCallID !== undefined;
     if (!rt.isEnabled() || !rt.isInitialized()) return;
     const config = rt.getConfig();
 
@@ -606,7 +621,11 @@ export async function registerExecutionHooks(ctx: PluginContext, rt: SandboxHook
       event.cwd,
       event.shell,
       config.network?.sshProxy !== false,
+      rt.platform,
     );
+    if (toolCallID && activeBatchCalls.has(toolCallID)) {
+      wrappedBatchShells.set(toolCallID, (wrappedBatchShells.get(toolCallID) ?? 0) + 1);
+    }
     rt.permissions.recordShellSandboxed(originalCommand);
   });
 

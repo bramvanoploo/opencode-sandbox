@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   renameSync,
@@ -12,7 +13,7 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
-import type { SandboxRuntimeConfig } from "@carderne/sandbox-runtime";
+import type { SandboxRuntimeConfig } from "@bramvanoploo/sandbox-runtime";
 import { parseAllowedPorts } from "./rpc.js";
 
 export { parseAllowedPorts };
@@ -29,6 +30,8 @@ export type SandboxConfig = Omit<SandboxRuntimeConfig, "network" | "filesystem">
   enabled?: boolean;
   sandboxUserShell?: boolean;
   enableAccessRequestTool?: boolean;
+  showBubble?: boolean;
+  showHeaderButton?: boolean;
   /**
    * Whether to load project-local `.opencode/sandbox.json` overrides.
    * Global-only setting (defaults to `true`).
@@ -74,6 +77,8 @@ export const DEFAULT_CONFIG: SandboxConfig = {
   enabled: true,
   sandboxUserShell: true,
   enableAccessRequestTool: false,
+  showBubble: true,
+  showHeaderButton: true,
   loadProjectConfig: true,
   persistAlwaysTo: "session",
   network: {
@@ -426,26 +431,30 @@ function parseConfig(configPath: string): SandboxConfigFile {
 const MAX_REPORTED_ISSUES = 256;
 const reportedConfigIssues = new Set<string>();
 
-function readJsonConfig(configPath: string, warn: boolean, issues?: string[]): SandboxConfigFile {
-  if (!existsSync(configPath)) return {};
+function readJsonConfigStatus(
+  configPath: string,
+  warn: boolean,
+  issues?: string[],
+): { config: SandboxConfigFile; failed: boolean } {
+  if (!existsSync(configPath)) return { config: {}, failed: false };
   try {
-    return parseConfig(configPath);
+    return { config: parseConfig(configPath), failed: false };
   } catch (error) {
-    if (!warn) return {};
+    if (!warn) return { config: {}, failed: true };
     const issue = `Could not parse ${configPath}: ${
       error instanceof Error ? error.message : String(error)
     }`;
-    if (reportedConfigIssues.has(issue)) return {};
+    if (reportedConfigIssues.has(issue)) return { config: {}, failed: true };
     if (reportedConfigIssues.size >= MAX_REPORTED_ISSUES) reportedConfigIssues.clear();
     reportedConfigIssues.add(issue);
     console.error(`[opencode-sandbox] Warning: ${issue}`);
     issues?.push(issue);
-    return {};
+    return { config: {}, failed: true };
   }
 }
 
 export function readConfigLayer(configPath: string): SandboxConfigFile {
-  return readJsonConfig(configPath, false);
+  return readJsonConfigStatus(configPath, false).config;
 }
 
 /**
@@ -535,9 +544,12 @@ export function loadConfig(
     return cached.config;
   }
 
-  const globalConfig = readJsonConfig(globalPath, true, configIssues);
-  const allowProject = globalConfig.loadProjectConfig !== false;
-  const projectConfig = allowProject ? readJsonConfig(projectPath, true, configIssues) : {};
+  const globalResult = readJsonConfigStatus(globalPath, true, configIssues);
+  const globalConfig = globalResult.config;
+  const allowProject = !globalResult.failed && globalConfig.loadProjectConfig !== false;
+  const projectConfig = allowProject
+    ? readJsonConfigStatus(projectPath, true, configIssues).config
+    : {};
   const { config: pluginConfig, ignored: pluginIgnored } = sanitizePluginOptions(pluginOptions);
   const entryIgnored = [...pluginIgnored];
   const merged = mergeConfigLayers(
@@ -547,13 +559,20 @@ export function loadConfig(
     pluginConfig,
     entryIgnored,
   );
+  if (globalResult.failed) {
+    // Fail closed when global config is unparseable so global restrictions are not silently weakened.
+    merged.loadProjectConfig = false;
+    if (merged.network) merged.network.allowedDomains = [];
+    if (merged.filesystem) merged.filesystem.allowWrite = [];
+  }
   if (ignoredSafetyOverrides) {
     for (const key of entryIgnored) pushUnique(ignoredSafetyOverrides, key);
   }
-  if (configCache.size >= MAX_CONFIG_CACHE_ENTRIES) {
+  if (!configCache.has(cacheKey) && configCache.size >= MAX_CONFIG_CACHE_ENTRIES) {
     const oldest = configCache.keys().next().value;
     if (oldest !== undefined) configCache.delete(oldest);
   }
+  configCache.delete(cacheKey);
   configCache.set(cacheKey, { sig, pluginOptions, config: merged, ignored: entryIgnored });
   return merged;
 }
@@ -579,6 +598,8 @@ function writeConfigFile(configPath: string, config: SandboxConfigFile): void {
   }
 }
 
+// shortcut: withConfigLock is synchronous because public config writers are synchronous;
+// only blocks the event loop when two OS processes contend on the same sandbox.json at once.
 function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
@@ -592,23 +613,34 @@ function withConfigLock<T>(configPath: string, fn: () => T): T {
   mkdirSync(dirname(configPath), { recursive: true });
   const lockPath = `${configPath}.lock`;
   const deadline = Date.now() + 5_000;
+  let lockIno: number | undefined;
   for (;;) {
     try {
       mkdirSync(lockPath);
+      try {
+        lockIno = lstatSync(lockPath).ino;
+      } catch {
+        lockIno = undefined;
+      }
       break;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      let stale = false;
+      let st;
       try {
-        stale = Date.now() - statSync(lockPath).mtimeMs > 30_000;
+        st = lstatSync(lockPath);
       } catch {
-        continue; // Vanished between the failed mkdir and the stat; retry now.
+        continue; // Vanished between the failed mkdir and the lstat; retry now.
       }
-      if (stale) {
+      if (Date.now() - st.mtimeMs > 30_000) {
+        const staleTmp = `${lockPath}.stale.${process.pid}.${randomUUID()}`;
         try {
-          rmSync(lockPath, { recursive: true, force: true });
+          // shortcut: lstatSync + renameSync on mkdir locks has a sub-ms TOCTOU window if replaced in between.
+          if (lstatSync(lockPath).ino === st.ino) {
+            renameSync(lockPath, staleTmp);
+            rmSync(staleTmp, { recursive: true, force: true });
+          }
         } catch {
-          // Another process stole it first; keep waiting.
+          // Another process stole or removed it first; keep waiting.
         }
       }
       if (Date.now() > deadline) throw new Error(`Timed out waiting for config lock: ${lockPath}`);
@@ -619,7 +651,9 @@ function withConfigLock<T>(configPath: string, fn: () => T): T {
     return fn();
   } finally {
     try {
-      rmSync(lockPath, { recursive: true, force: true });
+      if (lockIno === undefined || lstatSync(lockPath).ino === lockIno) {
+        rmSync(lockPath, { recursive: true, force: true });
+      }
     } catch {
       // Already gone.
     }
@@ -663,6 +697,8 @@ export interface ConfigSettingsPatch {
   enabled?: boolean;
   sandboxUserShell?: boolean;
   enableAccessRequestTool?: boolean;
+  showBubble?: boolean;
+  showHeaderButton?: boolean;
   loadProjectConfig?: boolean;
   persistAlwaysTo?: PersistScope;
   networkDisabled?: boolean;
@@ -687,17 +723,25 @@ export function updateConfigSettings(configPath: string, patch: ConfigSettingsPa
   withConfigLock(configPath, () => updateConfigSettingsUnlocked(configPath, patch));
 }
 
+const TOP_LEVEL_PATCH_KEYS = [
+  "enabled",
+  "sandboxUserShell",
+  "enableAccessRequestTool",
+  "showBubble",
+  "showHeaderButton",
+  "loadProjectConfig",
+  "persistAlwaysTo",
+  "ignoreViolations",
+] as const satisfies ReadonlyArray<keyof ConfigSettingsPatch & keyof SandboxConfigFile>;
+
 function updateConfigSettingsUnlocked(configPath: string, patch: ConfigSettingsPatch): void {
   const config = readConfigForWrite(configPath);
   const next: SandboxConfigFile = { ...config };
-  if (patch.enabled !== undefined) next.enabled = patch.enabled;
-  if (patch.sandboxUserShell !== undefined) next.sandboxUserShell = patch.sandboxUserShell;
-  if (patch.enableAccessRequestTool !== undefined) {
-    next.enableAccessRequestTool = patch.enableAccessRequestTool;
+  for (const key of TOP_LEVEL_PATCH_KEYS) {
+    if (patch[key] !== undefined) {
+      (next as Record<string, unknown>)[key] = patch[key];
+    }
   }
-  if (patch.loadProjectConfig !== undefined) next.loadProjectConfig = patch.loadProjectConfig;
-  if (patch.persistAlwaysTo !== undefined) next.persistAlwaysTo = patch.persistAlwaysTo;
-  if (patch.ignoreViolations !== undefined) next.ignoreViolations = patch.ignoreViolations;
 
   const hasNetworkPatch =
     patch.networkDisabled !== undefined ||

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 
-import { createSandboxManager } from "@carderne/sandbox-runtime";
+import { createSandboxManager } from "@bramvanoploo/sandbox-runtime";
 import { DEFAULT_CONFIG } from "../src/config.js";
 import {
   formatSandboxConfiguration,
@@ -174,7 +174,7 @@ test("warnings and formatting helpers reflect config state", () => {
   assert.ok(details.includes("Session allowed: session.dev"));
 });
 
-test("real @carderne/sandbox-runtime enforces write restrictions on Linux", async (t) => {
+test("real @bramvanoploo/sandbox-runtime enforces write restrictions on Linux", async (t) => {
   if (process.platform !== "linux") {
     t.skip("Linux bubblewrap test");
     return;
@@ -344,4 +344,46 @@ test("buildRuntimeConfig delegates allowedDomains to askCallback when allowedPor
   });
   assert.deepEqual(cfg.network.allowedDomains, []);
   assert.equal(cfg.network.strictAllowlist, false);
+});
+
+test("wrapShellCommand validates socksProxyPort range", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "opencode-sandbox-socks-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const wrappedCommands: string[] = [];
+  let port: number | undefined = 1080;
+  const fakeManager = {
+    wrapWithSandbox: async (cmd: string) => {
+      wrappedCommands.push(cmd);
+      return cmd;
+    },
+    getSocksProxyPort: () => port,
+  } as unknown as Parameters<typeof wrapShellCommand>[0];
+
+  await wrapShellCommand(fakeManager, "echo ok", dir, undefined, true);
+  port = 70000;
+  await wrapShellCommand(fakeManager, "echo out-of-range", dir, undefined, true);
+  assert.equal(wrappedCommands.length, 2);
+});
+
+test("wrapShellCommand injects ssh() on darwin only for POSIX shells", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "opencode-sandbox-darwin-ssh-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const wrappedCommands: string[] = [];
+  const fakeManager = {
+    wrapWithSandbox: async (cmd: string) => {
+      wrappedCommands.push(cmd);
+      return cmd;
+    },
+    getSocksProxyPort: () => 1080,
+  } as unknown as Parameters<typeof wrapShellCommand>[0];
+
+  await wrapShellCommand(fakeManager, "ssh host", dir, "/bin/zsh", true, "darwin");
+  await wrapShellCommand(fakeManager, "ssh host", dir, "/usr/local/bin/fish", true, "darwin");
+  await wrapShellCommand(fakeManager, "ssh host", dir, "/bin/bash", true, "linux");
+
+  assert.match(wrappedCommands[0]!, /^ssh\(\) \{ \/usr\/bin\/ssh /);
+  assert.equal(wrappedCommands[1], "ssh host");
+  assert.equal(wrappedCommands[2], "ssh host");
 });

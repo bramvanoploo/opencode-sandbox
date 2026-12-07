@@ -8,6 +8,8 @@ export interface SandboxSettingsSnapshot {
   enabled: boolean;
   sandboxUserShell: boolean;
   enableAccessRequestTool: boolean;
+  showBubble: boolean;
+  showHeaderButton: boolean;
   loadProjectConfig: boolean;
   persistAlwaysTo: PersistScope;
   networkDisabled: boolean;
@@ -46,54 +48,64 @@ export interface SandboxStatusPayload {
   globalSettings: SandboxSettingsSnapshot;
 }
 
+export const DEFAULT_SETTINGS_SNAPSHOT: SandboxSettingsSnapshot = {
+  enabled: true,
+  sandboxUserShell: true,
+  enableAccessRequestTool: false,
+  showBubble: true,
+  showHeaderButton: true,
+  loadProjectConfig: true,
+  persistAlwaysTo: "session",
+  networkDisabled: false,
+  allowLocalBinding: false,
+  allowAllUnixSockets: false,
+  allowSSHAgentSocket: false,
+  sshProxy: true,
+  filesystemDisabled: false,
+  denyMandatoryCwdFiles: true,
+  allowedDomains: [],
+  deniedDomains: [],
+  allowedPorts: [],
+  allowUnixSockets: [],
+  allowRead: [],
+  denyRead: [],
+  allowWrite: [],
+  denyWrite: [],
+  ignoreViolations: [],
+};
+
+const SETTINGS_SNAPSHOT_PROPERTIES = {
+  enabled: { type: "boolean" },
+  sandboxUserShell: { type: "boolean" },
+  enableAccessRequestTool: { type: "boolean" },
+  showBubble: { type: "boolean" },
+  showHeaderButton: { type: "boolean" },
+  loadProjectConfig: { type: "boolean" },
+  persistAlwaysTo: { type: "string", enum: ["project", "global", "session"] },
+  networkDisabled: { type: "boolean" },
+  allowLocalBinding: { type: "boolean" },
+  allowAllUnixSockets: { type: "boolean" },
+  allowSSHAgentSocket: { type: "boolean" },
+  sshProxy: { type: "boolean" },
+  filesystemDisabled: { type: "boolean" },
+  denyMandatoryCwdFiles: { type: "boolean" },
+  allowedDomains: { type: "array", items: { type: "string" } },
+  deniedDomains: { type: "array", items: { type: "string" } },
+  allowedPorts: { type: "array", items: { type: "number" } },
+  allowUnixSockets: { type: "array", items: { type: "string" } },
+  allowRead: { type: "array", items: { type: "string" } },
+  denyRead: { type: "array", items: { type: "string" } },
+  allowWrite: { type: "array", items: { type: "string" } },
+  denyWrite: { type: "array", items: { type: "string" } },
+  ignoreViolations: { type: "array", items: { type: "string" } },
+} as const;
+
 const SETTINGS_SNAPSHOT_SCHEMA = {
   type: "object",
-  properties: {
-    enabled: { type: "boolean" },
-    sandboxUserShell: { type: "boolean" },
-    enableAccessRequestTool: { type: "boolean" },
-    loadProjectConfig: { type: "boolean" },
-    persistAlwaysTo: { type: "string", enum: ["project", "global", "session"] },
-    networkDisabled: { type: "boolean" },
-    allowLocalBinding: { type: "boolean" },
-    allowAllUnixSockets: { type: "boolean" },
-    allowSSHAgentSocket: { type: "boolean" },
-    sshProxy: { type: "boolean" },
-    filesystemDisabled: { type: "boolean" },
-    denyMandatoryCwdFiles: { type: "boolean" },
-    allowedDomains: { type: "array", items: { type: "string" } },
-    deniedDomains: { type: "array", items: { type: "string" } },
-    allowedPorts: { type: "array", items: { type: "number" } },
-    allowUnixSockets: { type: "array", items: { type: "string" } },
-    allowRead: { type: "array", items: { type: "string" } },
-    denyRead: { type: "array", items: { type: "string" } },
-    allowWrite: { type: "array", items: { type: "string" } },
-    denyWrite: { type: "array", items: { type: "string" } },
-    ignoreViolations: { type: "array", items: { type: "string" } },
-  },
-  required: [
-    "enabled",
-    "sandboxUserShell",
-    "enableAccessRequestTool",
-    "loadProjectConfig",
-    "persistAlwaysTo",
-    "networkDisabled",
-    "allowLocalBinding",
-    "allowAllUnixSockets",
-    "allowSSHAgentSocket",
-    "sshProxy",
-    "filesystemDisabled",
-    "denyMandatoryCwdFiles",
-    "allowedDomains",
-    "deniedDomains",
-    "allowedPorts",
-    "allowUnixSockets",
-    "allowRead",
-    "denyRead",
-    "allowWrite",
-    "denyWrite",
-    "ignoreViolations",
-  ],
+  properties: SETTINGS_SNAPSHOT_PROPERTIES,
+  required: Object.keys(SETTINGS_SNAPSHOT_PROPERTIES) as Array<
+    keyof typeof SETTINGS_SNAPSHOT_PROPERTIES
+  >,
   additionalProperties: false,
 } as const;
 
