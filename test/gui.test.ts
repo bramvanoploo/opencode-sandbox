@@ -65,8 +65,17 @@ function loadGuiPlugin() {
       };
       return {
         template: () => () => createMockNode(),
+        // Solid invokes function refs through use(); call it like the real
+        // one does (no owner tracking needed for these tests).
+        use: (fn: (el: unknown) => void, el: unknown) => fn(el),
+        // Solid's insert evaluates the accessor and renders whatever it
+        // returns — nested getters (hoisted memos) and arrays included.
         insert: (_parent: unknown, accessor: unknown) => {
-          if (typeof accessor === "function") accessor();
+          const evalRenderable = (val: unknown): void => {
+            if (typeof val === "function") evalRenderable(val());
+            else if (Array.isArray(val)) val.forEach(evalRenderable);
+          };
+          evalRenderable(accessor);
         },
         createComponent: (comp: unknown, props: Record<string, any>) => {
           renderedComponents.push({ comp, props });
@@ -125,6 +134,18 @@ function createGuiHarness(
     projectConfigExists?: boolean;
     holdStatus?: boolean;
     failCreate?: boolean;
+    projectOverrideKeys?: string[];
+    additionalDirectories?: string[];
+    projectRules?: {
+      allowedDomains?: string[];
+      deniedDomains?: string[];
+      allowedPorts?: number[];
+      allowRead?: string[];
+      denyRead?: string[];
+      allowWrite?: string[];
+      denyWrite?: string[];
+    };
+    omitProjectRules?: boolean;
   } = {},
 ) {
   const { plugin, renderedComponents, effectRuns, tokens } = loadGuiPlugin();
@@ -171,6 +192,8 @@ function createGuiHarness(
     appearance: { font: () => "monospace" },
     sessions: {
       current: () => session,
+      list: () =>
+        (opts.additionalDirectories ?? []).map((directory) => ({ location: { directory } })),
     },
     layout: {
       settings: (tab: string) => {
@@ -291,6 +314,20 @@ function createGuiHarness(
             logExists: true,
             settings: snapshot,
             globalSettings: snapshot,
+            projectOverrideKeys: opts.projectOverrideKeys ?? [],
+            ...(opts.omitProjectRules
+              ? {}
+              : {
+                  projectRules: {
+                    allowedDomains: opts.projectRules?.allowedDomains ?? [],
+                    deniedDomains: opts.projectRules?.deniedDomains ?? [],
+                    allowedPorts: opts.projectRules?.allowedPorts ?? [],
+                    allowRead: opts.projectRules?.allowRead ?? [],
+                    denyRead: opts.projectRules?.denyRead ?? [],
+                    allowWrite: opts.projectRules?.allowWrite ?? [],
+                    denyWrite: opts.projectRules?.denyWrite ?? [],
+                  },
+                }),
             companions: [
               {
                 id: "opencode-mcp-sandbox",
@@ -360,6 +397,9 @@ function createGuiHarness(
         },
         updateSettings: async (patch: any, options?: unknown) => {
           rpcCalls.push({ method: "updateSettings", patch, options });
+          if (opts.throwOnToggle && typeof patch?.enabled === "boolean") {
+            throw new Error("rpc offline");
+          }
           if (typeof patch?.enabled === "boolean") enabled = patch.enabled;
           if (typeof patch?.sandboxUserShell === "boolean") sandboxUserShell = patch.sandboxUserShell;
           if (typeof patch?.showBubble === "boolean") showBubble = patch.showBubble;
@@ -640,7 +680,8 @@ test("gui plugin filters notify events, uses error icon, and surfaces RPC errors
   assert.equal(h.toasts.at(-1).icon, "circle-exclamation");
   assert.equal(h.toasts.at(-1).description, "Init failed");
 
-  h.getTitlebarItem().run();
+  assert.equal(h.getTitlebarItem().run, undefined);
+  h.getComposerPill().rows.find((r: any) => r.id === "toggle").run();
   await new Promise((r) => setTimeout(r, 5));
   assert.equal(h.toasts.at(-1).variant, "error");
   assert.ok(h.toasts.at(-1).description.includes("rpc offline"));
@@ -687,7 +728,7 @@ test("gui plugin shows bubble and header button by default and hides them when d
     (c) => c.props?.label === "Show prompt bubble",
   );
   const headerSwitch = h.renderedComponents.find(
-    (c) => c.props?.label === "Show header toggle button",
+    (c) => c.props?.label === "Show header status icon",
   );
   assert.ok(bubbleSwitch && headerSwitch);
   assert.equal(bubbleSwitch.props.checked, true);
@@ -737,7 +778,7 @@ test("gui plugin hides inactive settings when sandbox is disabled", async () => 
   for (const label of [
     "Enable sandbox",
     "Show prompt bubble",
-    "Show header toggle button",
+    "Show header status icon",
     "Load project sandbox.json",
   ]) {
     const comp = findByLabel(label);
@@ -887,4 +928,293 @@ test("gui plugin parses companions and selfUpdate from status payload and render
   assert.ok(findText("Update Sandbox (v0.9.0)"), "selfUpdate drives the self-update button");
   assert.ok(findText("Update All"), "self update + one companion update show Update All");
   assert.ok(findText("Check Updates"));
+});
+
+test("gui plugin renders Global and project tabs and project/global ComposerPill links", async () => {
+  const h = createGuiHarness({
+    directory: "/proj-a",
+    initialEnabled: true,
+    projectOverrideKeys: ["showBubble", "allowedDomains"],
+  });
+  await h.start();
+
+  const pill = h.getComposerPill();
+  assert.equal(pill.rows.find((r: any) => r.id === "status").detail, "OS enforced · Project overrides");
+  const projSettingsRow = pill.rows.find((r: any) => r.id === "project-settings");
+  assert.ok(projSettingsRow, "ComposerPill includes project-settings row");
+  assert.equal(projSettingsRow.detail, "Overridden");
+  assert.ok(pill.rows.find((r: any) => r.id === "settings")?.label === "Global settings...");
+
+  const titlebar = h.getTitlebarItem();
+  assert.ok(titlebar.title.includes("(Global + Project overrides)"));
+
+  const settingsPage = h.getSettingsPage();
+  settingsPage.render();
+
+  const textOf = (children: unknown): string => {
+    if (Array.isArray(children)) return children.map(textOf).join("");
+    if (typeof children === "function" && children.length === 0) {
+      return textOf((children as () => unknown)());
+    }
+    return typeof children === "string" ? children : "";
+  };
+  const findText = (text: string) =>
+    h.renderedComponents.some((c) => textOf(c.props?.children) === text);
+
+  const findLabel = (label: string) =>
+    h.renderedComponents.some((c) => c.props?.label === label);
+
+  assert.ok(findLabel("Global"), "Global tab renders");
+  assert.ok(findLabel("proj-a (Current)"), "Current project tab renders");
+
+  // Clicking Project settings in ComposerPill opens SettingsPage on the project tab.
+  projSettingsRow.run();
+  h.renderedComponents.length = 0;
+  settingsPage.render();
+  assert.ok(
+    h.renderedComponents.some((c) => c.props?.label === "2 overridden"),
+    "Project scope banner shows override count",
+  );
+  assert.ok(findText("Reset all overrides"));
+
+  // The persist select offers Global alongside the project option and shows the
+  // true stored value instead of mapping inherited "global" to "project".
+  const persistSelect = h.renderedComponents.find(
+    (c) => c.props?.label === "Persist Allow always to",
+  );
+  assert.ok(persistSelect);
+  assert.deepEqual(
+    persistSelect.props.options.map((o: { value: string }) => o.value),
+    ["session", "project", "global"],
+  );
+  assert.equal(persistSelect.props.value, "session");
+});
+
+test("gui plugin shows a loading card instead of another project's status while a foreign project tab loads", async () => {
+  const h = createGuiHarness({
+    directory: "/proj-a",
+    holdStatus: true,
+    additionalDirectories: ["/proj-b"],
+  });
+  await h.start();
+
+  const settingsPage = h.getSettingsPage();
+  settingsPage.render();
+  const projBTab = h.renderedComponents.find((c) => c.props?.label === "proj-b");
+  assert.ok(projBTab, "foreign project tab renders");
+
+  // Clicking it starts a status fetch that stays parked (holdStatus). Until it
+  // lands, the body must not fall back to the current project's status.
+  h.renderedComponents.length = 0;
+  projBTab.props.onClick();
+  settingsPage.render();
+
+  const textOf = (children: unknown): string => {
+    if (Array.isArray(children)) return children.map(textOf).join("");
+    if (typeof children === "function" && children.length === 0) {
+      return textOf((children as () => unknown)());
+    }
+    return typeof children === "string" ? children : "";
+  };
+  // The loading card's prose sits in a compiled template the mock discards, so
+  // the Retry button (unique to the loading card) is its visible marker.
+  assert.ok(
+    h.renderedComponents.some((c) => textOf(c.props?.children) === "Retry"),
+    "loading card renders",
+  );
+  assert.equal(
+    h.renderedComponents.some((c) => c.props?.label === "Protection mode"),
+    false,
+    "settings body stays hidden while the foreign tab loads",
+  );
+
+  // Once the fetch lands, the body renders with the foreign project's own status.
+  h.releaseStatus();
+  await new Promise((r) => setTimeout(r, 5));
+  h.renderedComponents.length = 0;
+  settingsPage.render();
+  assert.equal(
+    h.renderedComponents.some((c) => textOf(c.props?.children) === "Retry"),
+    false,
+    "loading card disappears once the status lands",
+  );
+  assert.ok(
+    h.renderedComponents.some((c) => c.props?.label === "Protection mode"),
+    "settings body renders with the foreign project's status",
+  );
+});
+
+test("gui plugin bubble toggle is session-only regardless of project config", async () => {
+  const projHarness = createGuiHarness({
+    directory: "/proj-a",
+    initialEnabled: true,
+    projectConfigExists: true,
+  });
+  await projHarness.start();
+  const projToggle = projHarness.getComposerPill().rows.find((r: any) => r.id === "toggle");
+  assert.equal(projToggle.detail, undefined, "toggle row carries no scope detail");
+  projToggle.run();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.ok(projHarness.rpcCalls.some((c) => c.method === "toggle"));
+  assert.equal(
+    projHarness.rpcCalls.some((c) => c.method === "updateSettings" && c.patch?.enabled !== undefined),
+    false,
+    "the bubble never writes enabled to a config file",
+  );
+
+  const globalHarness = createGuiHarness({
+    directory: "/proj-b",
+    initialEnabled: true,
+    projectConfigExists: false,
+  });
+  await globalHarness.start();
+  const globalToggle = globalHarness.getComposerPill().rows.find((r: any) => r.id === "toggle");
+  globalToggle.run();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.ok(globalHarness.rpcCalls.some((c) => c.method === "toggle"));
+  assert.equal(
+    globalHarness.rpcCalls.some((c) => c.method === "updateSettings"),
+    false,
+    "no project config: still session-only, no global write",
+  );
+});
+
+test("gui plugin unconfigured project tab inherits global display values", async () => {
+  const h = createGuiHarness({ directory: "/proj-a", projectConfigExists: false });
+  await h.start();
+
+  const settingsPage = h.getSettingsPage();
+  settingsPage.render();
+
+  // The current project has no sandbox.json and no overrides: its tab is
+  // "unconfigured" and must show the inherited global values, not blanks.
+  const projTab = h.renderedComponents.find((c) => c.props?.label === "proj-a (Current)");
+  assert.ok(projTab, "current project tab renders");
+  projTab.props.onClick();
+  settingsPage.render();
+
+  for (const id of ["show-bubble", "show-header-button"]) {
+    const row = h.renderedComponents.find((c) => c.props?.id === id);
+    assert.ok(row, `Display & Controls renders on project tabs (${id})`);
+    assert.equal(row.props.checked, true, `${id} inherits the global value`);
+  }
+
+  const loadSwitch = h.renderedComponents.find(
+    (c) => c.props?.title === "Load per-project sandbox.json",
+  );
+  assert.ok(loadSwitch, "global-only switch renders on project tabs");
+  assert.equal(loadSwitch.props.disabled, true, "global-only switch is disabled on project tabs");
+  assert.equal(loadSwitch.props.checked, true, "loadProjectConfig shows the inherited global value");
+});
+
+test("gui plugin routes saves and resets on a foreign project tab to that project", async () => {
+  const h = createGuiHarness({
+    directory: "/proj-a",
+    initialEnabled: true,
+    additionalDirectories: ["/proj-b"],
+    projectOverrideKeys: ["allowedDomains"],
+    projectRules: { allowedDomains: ["api.github.com"], allowRead: ["/srv/data"] },
+  });
+  await h.start();
+
+  const settingsPage = h.getSettingsPage();
+  settingsPage.render();
+
+  // Switch to the foreign project tab and let its status land.
+  const projBTab = h.renderedComponents.find((c) => c.props?.label === "proj-b");
+  assert.ok(projBTab, "foreign project tab renders");
+  projBTab.props.onClick();
+  await new Promise((r) => setTimeout(r, 5));
+  h.renderedComponents.length = 0;
+  settingsPage.render();
+
+  // The overridden list row carries the "Project override" badge.
+  assert.ok(
+    h.renderedComponents.some((c) => c.props?.label === "Project override"),
+    "overridden list row shows the Project override badge",
+  );
+
+  // Both policy cards report the project's own rules: on project tabs the card
+  // badge is "Custom rules" only when the project owns rules for that domain.
+  const netCard = h.renderedComponents.find((c) => c.props?.title === "Internet Access");
+  const fsCard = h.renderedComponents.find((c) => c.props?.title === "File Access");
+  assert.ok(netCard && fsCard, "both policy cards render");
+  assert.deepEqual(netCard.props.badge, { label: "Custom rules", tone: "safe" });
+  assert.deepEqual(fsCard.props.badge, { label: "Custom rules", tone: "safe" });
+
+  // Saving on the project tab sends only the project-owned list (not the merged
+  // global+project union) with project scope routed at /proj-b.
+  const domainInput = h.renderedComponents.find(
+    (c) => c.props?.label === "Add Allowed domains",
+  );
+  assert.ok(domainInput);
+  domainInput.props.onInput("example.com");
+  domainInput.props.onSubmit();
+  await new Promise((r) => setTimeout(r, 10));
+
+  const saves = h.rpcCalls.filter((c) => c.method === "updateSettings" && c.patch?.allowedDomains);
+  assert.equal(saves.length, 1, "one save per edit");
+  assert.deepEqual(saves[0].patch.allowedDomains, ["api.github.com", "example.com"]);
+  assert.equal(saves[0].patch.scope, "project");
+  assert.equal(saves[0].options?.location?.directory, "/proj-b");
+
+  // The override badge renders on the list row; its Reset clears just that key.
+  const resetBtn = h.renderedComponents.find((c) => c.props?.children === "Reset");
+  assert.ok(resetBtn, "overridden list row offers Reset");
+  resetBtn.props.onClick();
+  await new Promise((r) => setTimeout(r, 10));
+
+  const resets = h.rpcCalls.filter((c) => c.method === "updateSettings" && c.patch?.resetKeys);
+  assert.equal(resets.length, 1);
+  assert.deepEqual(resets[0].patch.resetKeys, ["allowedDomains"]);
+  assert.equal(resets[0].patch.scope, "project");
+  assert.equal(resets[0].options?.location?.directory, "/proj-b");
+
+  // "Reset all overrides" on the summary card routes the same way.
+  const resetAllBtn = h.renderedComponents.find(
+    (c) => c.props?.children === "Reset all overrides",
+  );
+  assert.ok(resetAllBtn, "summary card offers Reset all overrides");
+  resetAllBtn.props.onClick();
+  await new Promise((r) => setTimeout(r, 10));
+
+  const resetAllCalls = h.rpcCalls.filter(
+    (c) => c.method === "updateSettings" && c.patch?.resetAll,
+  );
+  assert.equal(resetAllCalls.length, 1);
+  assert.equal(resetAllCalls[0].patch.scope, "project");
+  assert.equal(resetAllCalls[0].options?.location?.directory, "/proj-b");
+});
+
+test("gui plugin falls back to empty project rules when the status payload omits them", async () => {
+  const h = createGuiHarness({
+    directory: "/proj-a",
+    additionalDirectories: ["/proj-b"],
+    omitProjectRules: true,
+  });
+  await h.start();
+
+  const settingsPage = h.getSettingsPage();
+  settingsPage.render();
+
+  const projBTab = h.renderedComponents.find((c) => c.props?.label === "proj-b");
+  assert.ok(projBTab, "foreign project tab renders");
+  projBTab.props.onClick();
+  await new Promise((r) => setTimeout(r, 5));
+  h.renderedComponents.length = 0;
+  settingsPage.render();
+
+  // A payload without projectRules (older backend) must not crash the editors
+  // nor show the merged global list: the project-owned fallback is empty.
+  const domainInput = h.renderedComponents.find(
+    (c) => c.props?.label === "Add Allowed domains",
+  );
+  assert.ok(domainInput, "list editor renders with the empty fallback");
+  domainInput.props.onInput("example.com");
+  domainInput.props.onSubmit();
+  await new Promise((r) => setTimeout(r, 10));
+
+  const saves = h.rpcCalls.filter((c) => c.method === "updateSettings" && c.patch?.allowedDomains);
+  assert.equal(saves.length, 1);
+  assert.deepEqual(saves[0].patch.allowedDomains, ["example.com"]);
 });

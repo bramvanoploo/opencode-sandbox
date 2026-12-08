@@ -801,3 +801,93 @@ function updateConfigSettingsUnlocked(configPath: string, patch: ConfigSettingsP
 
   writeConfigFile(configPath, next);
 }
+
+const PROJECT_OVERRIDE_TOP_KEYS = [
+  "enableAccessRequestTool",
+  "showBubble",
+  "showHeaderButton",
+  "persistAlwaysTo",
+] as const;
+
+const PROJECT_OVERRIDE_NETWORK_KEYS = [
+  "allowedDomains",
+  "deniedDomains",
+  "allowedPorts",
+] as const;
+
+const PROJECT_OVERRIDE_FILESYSTEM_KEYS = [
+  "allowRead",
+  "denyRead",
+  "allowWrite",
+  "denyWrite",
+] as const;
+
+/** Return flat settings snapshot keys explicitly set in a project config layer. */
+export function getProjectOverrideKeys(rawProjectConfig: SandboxConfigFile): string[] {
+  const { pruned } = pruneProjectSafetyOverrides(rawProjectConfig);
+  const keys: string[] = [];
+  for (const key of PROJECT_OVERRIDE_TOP_KEYS) {
+    if (pruned[key] !== undefined) keys.push(key);
+  }
+  if (isPlainObject(pruned.network)) {
+    for (const key of PROJECT_OVERRIDE_NETWORK_KEYS) {
+      if (pruned.network[key] !== undefined) keys.push(key);
+    }
+  }
+  if (isPlainObject(pruned.filesystem)) {
+    for (const key of PROJECT_OVERRIDE_FILESYSTEM_KEYS) {
+      if (pruned.filesystem[key] !== undefined) keys.push(key);
+    }
+  }
+  return keys;
+}
+
+/** Return the project-owned policy lists (pruned layer) so GUI editors never rewrite merged global entries. */
+export function getProjectRules(rawProjectConfig: SandboxConfigFile) {
+  const { pruned } = pruneProjectSafetyOverrides(rawProjectConfig);
+  const net = isPlainObject(pruned.network) ? pruned.network : {};
+  const fs = isPlainObject(pruned.filesystem) ? pruned.filesystem : {};
+  return {
+    allowedDomains: stringArray(net.allowedDomains) ?? [],
+    deniedDomains: stringArray(net.deniedDomains) ?? [],
+    allowedPorts: parseAllowedPorts(net.allowedPorts) ?? [],
+    allowRead: stringArray(fs.allowRead) ?? [],
+    denyRead: stringArray(fs.denyRead) ?? [],
+    allowWrite: stringArray(fs.allowWrite) ?? [],
+    denyWrite: stringArray(fs.denyWrite) ?? [],
+  };
+}
+
+/** Remove specific settings keys from a config file. */
+export function resetConfigSettings(configPath: string, keys: readonly string[]): void {
+  withConfigLock(configPath, () => {
+    if (!existsSync(configPath)) return;
+    const config = readConfigForWrite(configPath);
+    const next: SandboxConfigFile = { ...config };
+    const net = isPlainObject(config.network) ? { ...config.network } : undefined;
+    const fs = isPlainObject(config.filesystem) ? { ...config.filesystem } : undefined;
+
+    for (const key of keys) {
+      if (key in next) {
+        delete (next as Record<string, unknown>)[key];
+      }
+      if (net && key in net) {
+        delete (net as Record<string, unknown>)[key];
+      }
+      if (fs && key in fs) {
+        delete (fs as Record<string, unknown>)[key];
+      }
+    }
+
+    if (net) {
+      if (Object.keys(net).length === 0) delete next.network;
+      else next.network = net as SandboxConfigFile["network"];
+    }
+    if (fs) {
+      if (Object.keys(fs).length === 0) delete next.filesystem;
+      else next.filesystem = fs as SandboxConfigFile["filesystem"];
+    }
+
+    writeConfigFile(configPath, next);
+  });
+}

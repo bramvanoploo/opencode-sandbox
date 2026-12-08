@@ -10,7 +10,7 @@ A project config can never **weaken** containment: a cloned repository cannot sw
 
 Plugin options (passed to the plugin when OpenCode loads it) merge below the global and project layers, but their trust level cannot be verified from inside the plugin, so they go through the same weakening filter: containment-weakening values there are dropped as well, with the same startup warning. Use the global config for trusted settings.
 
-In **OpenCode Desktop**, you can also view active rules and edit global `sandbox.json` settings (`enabled`, `sandboxUserShell`, `persistAlwaysTo`, `showBubble`, `showHeaderButton`, network/filesystem policies, `ignoreViolations`, `enableAccessRequestTool`, and `loadProjectConfig`) plus session `readOnly` mode under **Settings → Sandbox**.
+In **OpenCode Desktop**, **Settings → Sandbox** opens with a scope tab bar: a **Global** tab plus one tab per known project. The Global tab edits the global `sandbox.json` (`enabled`, `sandboxUserShell`, `persistAlwaysTo`, `showBubble`, `showHeaderButton`, network/filesystem policies, `ignoreViolations`, `enableAccessRequestTool`, and `loadProjectConfig`). Project tabs show the inherited effective settings (project values win), mark each overridden value with a badge and a per-row **Reset**, and offer **Reset all overrides** — which removes only the tracked override keys, leaving untracked (inert) keys in the project file alone. Policy lists on project tabs show only the project's own entries; saving edits just those entries, and resetting an overridden list restores the inherited global ones. Global-only controls (enablement, `sandboxUserShell`, `ignoreViolations`, containment toggles, `loadProjectConfig`) stay on the Global tab; session controls (`readOnly`, temporary approvals, the rules & activity-log dialog) are reachable from every tab.
 
 See [`sandbox.json`](../sandbox.json) for an example configuration.
 
@@ -20,7 +20,7 @@ See [`sandbox.json`](../sandbox.json) for an example configuration.
   "sandboxUserShell": true,          // Set false to only sandbox agent `shell` tool calls
   "enableAccessRequestTool": false,  // Enable sandbox_status and sandbox_request_access tools
   "showBubble": true,                // Show the Sandbox bubble above the prompt input
-  "showHeaderButton": true,          // Show the Sandbox toggle button in the window header
+  "showHeaderButton": true,          // Show the Sandbox status pill in the window header (display-only; toggling lives in the composer pill)
   "loadProjectConfig": true,         // Global-only: set false to ignore .opencode/sandbox.json
   "persistAlwaysTo": "session",      // Where "Allow always" syncs rules: "session" | "global" | "project"
   "network": {

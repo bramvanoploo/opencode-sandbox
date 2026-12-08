@@ -19,11 +19,14 @@ import {
 import {
   DEFAULT_CONFIG,
   getConfigPaths,
+  getProjectOverrideKeys,
+  getProjectRules,
   hasProjectIgnoredSetting,
   loadConfig,
   mergeConfigLayers,
   parseAllowedPorts,
   readConfigLayer,
+  resetConfigSettings,
   updateConfigSettings,
   type PersistScope,
   type SandboxConfig,
@@ -475,6 +478,12 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
             readConfigLayer(paths.globalPath),
             {},
           );
+          const rawProjectLayer =
+            globalOnlyConfig.loadProjectConfig !== false && existsSync(paths.projectPath)
+              ? readConfigLayer(paths.projectPath)
+              : {};
+          const projectOverrideKeys = getProjectOverrideKeys(rawProjectLayer);
+          const projectRules = getProjectRules(rawProjectLayer);
           const loadedPlugins = await getLoadedPlugins();
           return {
             enabled: sandboxEnabled,
@@ -499,6 +508,8 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
             })(),
             settings: toSettingsSnapshot(config),
             globalSettings: toSettingsSnapshot(globalOnlyConfig),
+            projectOverrideKeys,
+            projectRules,
             companions: await getCompanionStatuses(paths, loadedPlugins),
             selfUpdate: updateTracker.getSelfStatus(loadedPlugins),
           };
@@ -587,6 +598,29 @@ export function createSandboxPlugin(deps: SandboxPluginDeps = {}) {
             return { ok: false, message: msg };
           }
           const paths = getConfigPaths(defaultCwd);
+          const resetKeys = optStrings("resetKeys");
+          const isResetAll = scope === "project" && data.resetAll === true;
+          if (isResetAll || (scope === "project" && resetKeys && resetKeys.length > 0)) {
+            try {
+              // resetAll removes every tracked override key, never the whole
+              // file: untracked keys are inert (the loader prunes or ignores
+              // them) and deleting them is not "reset overrides".
+              const keys = isResetAll
+                ? getProjectOverrideKeys(readConfigLayer(paths.projectPath))
+                : resetKeys!;
+              if (keys.length > 0) resetConfigSettings(paths.projectPath, keys);
+              refreshSandbox(getConfig());
+              const msg = isResetAll
+                ? "Reset all project sandbox overrides to global defaults"
+                : "Reset project setting to global default";
+              await runtime.emitNotify("info", msg, "Sandbox");
+              return { ok: true, message: msg };
+            } catch (error) {
+              const msg = `Failed to reset project settings: ${error instanceof Error ? error.message : String(error)}`;
+              await runtime.emitNotify("error", msg, "Sandbox");
+              return { ok: false, message: msg };
+            }
+          }
           let targetPath = scope === "global" ? paths.globalPath : paths.projectPath;
           let effectiveScope = scope;
           // Settings the project layer ignores on load (see

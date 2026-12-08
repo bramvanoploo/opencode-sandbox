@@ -656,3 +656,84 @@ test("updateConfigSettings persists filesystem/tool settings, recovers stale loc
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("getProjectOverrideKeys and resetConfigSettings manage project-scoped overrides", async () => {
+  const { getProjectOverrideKeys, resetConfigSettings } = await import("../src/config.js");
+  const root = mkdtempSync(join(tmpdir(), "opencode-sandbox-proj-reset-"));
+  try {
+    const projectFile = join(root, "sandbox.json");
+    writeFileSync(
+      projectFile,
+      JSON.stringify({
+        enabled: false,
+        showBubble: false,
+        network: { allowedDomains: ["example.com"] },
+        filesystem: { denyRead: ["/secret"] },
+      }),
+    );
+
+    const parsed = JSON.parse(readFileSync(projectFile, "utf-8"));
+    const overrideKeys = getProjectOverrideKeys(parsed);
+    assert.deepEqual([...overrideKeys].sort(), [
+      "allowedDomains",
+      "denyRead",
+      "showBubble",
+    ]);
+
+    resetConfigSettings(projectFile, ["allowedDomains"]);
+    const afterSingle = JSON.parse(readFileSync(projectFile, "utf-8"));
+    assert.equal(afterSingle.network, undefined);
+    assert.equal(afterSingle.showBubble, false);
+    assert.deepEqual(afterSingle.filesystem?.denyRead, ["/secret"]);
+
+    // Full reset: every tracked override plus the inert `enabled: false` the
+    // pruner leaves behind, so the file ends up empty.
+    resetConfigSettings(projectFile, [...overrideKeys, "enabled"]);
+    assert.deepEqual(JSON.parse(readFileSync(projectFile, "utf-8")), {});
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("getProjectRules normalizes the project-owned policy lists", async () => {
+  const { getProjectRules } = await import("../src/config.js");
+  // Config files are JSON; values may be any shape until normalized.
+  const parse = (value: unknown) => JSON.parse(JSON.stringify(value)) as any;
+  const empty = {
+    allowedDomains: [],
+    deniedDomains: [],
+    allowedPorts: [],
+    allowRead: [],
+    denyRead: [],
+    allowWrite: [],
+    denyWrite: [],
+  };
+
+  // Well-formed lists pass through; numeric-string ports normalize to numbers.
+  assert.deepEqual(
+    getProjectRules(
+      parse({
+        network: { allowedDomains: ["api.github.com"], allowedPorts: [443, "8080"] },
+        filesystem: { allowRead: ["/tmp/data"], denyWrite: [".env"] },
+      }),
+    ),
+    {
+      allowedDomains: ["api.github.com"],
+      deniedDomains: [],
+      allowedPorts: [443, 8080],
+      allowRead: ["/tmp/data"],
+      denyRead: [],
+      allowWrite: [],
+      denyWrite: [".env"],
+    },
+  );
+
+  // Malformed values degrade to empty arrays rather than undefined.
+  assert.deepEqual(
+    getProjectRules(parse({ network: { allowedDomains: "github.com", allowedPorts: "all" } })),
+    empty,
+  );
+
+  // An empty project file yields the full empty shape.
+  assert.deepEqual(getProjectRules(parse({})), empty);
+});

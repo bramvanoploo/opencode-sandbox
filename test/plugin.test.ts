@@ -1290,6 +1290,56 @@ test("read-only mode, session reset, audit log, and settings RPC work end to end
   assert.equal(roWhileDisabled.readOnly, false);
 });
 
+test("updateSettings resetKeys and resetAll clear project overrides end to end", async (t) => {
+  const { projectDir } = setupTempEnv(t);
+  const projectConfigPath = join(projectDir, ".opencode", "sandbox.json");
+  writeFileSync(
+    projectConfigPath,
+    JSON.stringify({
+      showBubble: false,
+      network: { allowedDomains: ["api.github.com"], disabled: true },
+    }),
+  );
+  const h = createHarness(projectDir);
+  const cleanup = await h.start();
+  t.after(cleanup);
+
+  const before = (await h.rpcHandlers.get("status")!()) as any;
+  assert.ok(before.projectOverrideKeys.includes("showBubble"));
+  assert.ok(before.projectOverrideKeys.includes("allowedDomains"));
+  // network.disabled weakens containment: pruned from the override list.
+  assert.equal(before.projectOverrideKeys.includes("disabled"), false);
+  // projectRules exposes the project-owned policy lists for GUI editors.
+  assert.deepEqual(before.projectRules.allowedDomains, ["api.github.com"]);
+  assert.deepEqual(before.projectRules.allowRead, []);
+
+  // resetKeys removes only the listed keys.
+  const keysRes = (await h.rpcHandlers.get("updateSettings")!({
+    scope: "project",
+    resetKeys: ["showBubble"],
+  })) as { ok: boolean; message: string };
+  assert.equal(keysRes.ok, true);
+  const afterKeys = JSON.parse(readFileSync(projectConfigPath, "utf8"));
+  assert.equal("showBubble" in afterKeys, false);
+  assert.deepEqual(afterKeys.network.allowedDomains, ["api.github.com"]);
+  assert.equal(afterKeys.network.disabled, true);
+
+  // resetAll removes every tracked override key but leaves untracked keys
+  // (here the inert network.disabled, which the loader prunes anyway).
+  const allRes = (await h.rpcHandlers.get("updateSettings")!({
+    scope: "project",
+    resetAll: true,
+  })) as { ok: boolean; message: string };
+  assert.equal(allRes.ok, true);
+  assert.deepEqual(JSON.parse(readFileSync(projectConfigPath, "utf8")), {
+    network: { disabled: true },
+  });
+
+  const after = (await h.rpcHandlers.get("status")!()) as any;
+  assert.deepEqual(after.projectOverrideKeys, []);
+  assert.deepEqual(after.projectRules.allowedDomains, []);
+});
+
 test("allowedPorts enforces port filtering via askCallback and validates updateSettings", async (t) => {
   const { projectDir } = setupTempEnv(t);
   writeFileSync(

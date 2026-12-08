@@ -56,6 +56,16 @@ export interface SandboxSettingsSnapshot {
   ignoreViolations: string[];
 }
 
+export interface ProjectRulesPayload {
+  allowedDomains: string[];
+  deniedDomains: string[];
+  allowedPorts: number[];
+  allowRead: string[];
+  denyRead: string[];
+  allowWrite: string[];
+  denyWrite: string[];
+}
+
 export interface SandboxStatusPayload {
   enabled: boolean;
   initialized: boolean;
@@ -72,6 +82,8 @@ export interface SandboxStatusPayload {
   logExists?: boolean;
   settings: SandboxSettingsSnapshot;
   globalSettings: SandboxSettingsSnapshot;
+  projectOverrideKeys?: string[];
+  projectRules?: ProjectRulesPayload;
   companions?: Array<
     CompanionPluginStatus & {
       installedVersion?: string;
@@ -228,6 +240,20 @@ export const SandboxRpc = Rpc.define({
           logExists: { type: "boolean" },
           settings: SETTINGS_SNAPSHOT_SCHEMA,
           globalSettings: SETTINGS_SNAPSHOT_SCHEMA,
+          projectOverrideKeys: { type: "array", items: { type: "string" } },
+          projectRules: {
+            type: "object",
+            properties: {
+              allowedDomains: { type: "array", items: { type: "string" } },
+              deniedDomains: { type: "array", items: { type: "string" } },
+              allowedPorts: { type: "array", items: { type: "number" } },
+              allowRead: { type: "array", items: { type: "string" } },
+              denyRead: { type: "array", items: { type: "string" } },
+              allowWrite: { type: "array", items: { type: "string" } },
+              denyWrite: { type: "array", items: { type: "string" } },
+            },
+            additionalProperties: false,
+          },
           companions: { type: "array", items: COMPANION_STATUS_SCHEMA },
           selfUpdate: PLUGIN_UPDATE_INFO_SCHEMA,
         },
@@ -306,6 +332,8 @@ export const SandboxRpc = Rpc.define({
         type: "object",
         properties: {
           scope: { type: "string", enum: ["project", "global"] },
+          resetAll: { type: "boolean" },
+          resetKeys: { type: "array", items: { type: "string" } },
           ...SETTINGS_SNAPSHOT_SCHEMA.properties,
         },
         additionalProperties: false,

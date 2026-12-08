@@ -39,6 +39,12 @@ Every plugin's `SettingsPage` container uses:
 
 Sections appear in this exact order:
 
+Plugins with per-project settings render a **scope tab bar** above the sections: one scrollable `role="tablist"` line (a **Global** tab plus one tab per known project) with `ctx.ui.IconButton` prev/next arrows. Per-tab rules:
+
+- Project tabs open with a **project-overrides summary card** (override count, project config path, per-setting reset, `Reset all overrides`) — a status summary, not a technical control, so it does not belong in an Advanced drawer.
+- The hero (including `View rules` and the 3-pill strip with the session-scoped `Temporary approvals`) renders on every tab; global-only runtime controls (enable/emergency row), the Activity Log card, and the Security Suite card render on the Global tab only.
+- **Display & Controls** renders on every tab; on project tabs hide advanced items whose edits would silently write the global file (e.g. `Ignored violations`) and keep global-only rows visible but disabled with a `Global only` badge.
+
 1. **Status Hero Card (`SettingsCard`)**
    - `CardHeader` with plugin icon (`lock` / `mcp` / `shield`), title, live `StatusBadge` (`dot: true`), plain-English subtitle, and `Refresh` button (wrapped in `Tooltip`).
    - Error/warning `CalloutBanner`s when `configError`, warnings, or missing runtime occur.
@@ -56,7 +62,7 @@ Sections appear in this exact order:
 4. **Display & Controls Card (`SettingsCard`)**
    - `CardHeader` with `appearance` icon, title `Display & Controls`.
    - `Show prompt bubble` switch (`id="show-bubble"`).
-   - `Show header toggle button` switch (`id="show-header-button"`).
+   - `Show header status icon` switch (`id="show-header-button"`).
    - `Configuration file` row with path description and `Open <filename>.json` button (`icon="open-file"`).
 5. **OpenCode Security Suite Card (`SettingsCard`)**
    - Shown when `companions().length > 0`.
@@ -104,6 +110,7 @@ Before finishing any GUI change in any of the three plugins, verify:
 - [ ] No raw `<input>` is used where `ctx.ui.TextInput` or `RuleListEditor` belongs.
 - [ ] `InfoTip` tooltips are used selectively (helpful context only, not clutter).
 - [ ] Technical/rare options live inside a collapsible `Advanced ...` drawer.
+- [ ] Plugins with per-project settings: scope tab bar present, hero rendered on every tab, global-only controls Global-tab-only, `Display & Controls` rendered on every tab.
 - [ ] `Display & Controls`, `OpenCode Security Suite`, and `Links` match the sibling plugins.
 - [ ] Every `SettingsPage.entries` `id` matches an actual `id="..."` in the rendered DOM.
 - [ ] `npm run all` (`tsc --noEmit`, `build`, and tests) passes cleanly.
