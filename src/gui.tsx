@@ -1093,20 +1093,20 @@ function formatAuditLines(entries: AuditEntry[]): string {
 
 const LOCK_CLOSED_SVG =
   `<svg id="opencode-sandbox-lock-closed" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">` +
-  `<rect x="3" y="7.5" width="10" height="6.5" rx="1.5" stroke="${PALETTE.safe.color}" stroke-width="1.5"/>` +
-  `<path d="M5.25 7.5V5.25a2.75 2.75 0 0 1 5.5 0V7.5" stroke="${PALETTE.safe.color}" stroke-width="1.5" stroke-linecap="round"/>` +
+  `<rect x="3" y="7.5" width="10" height="6.5" rx="1.5" stroke="currentColor" stroke-width="1.5"/>` +
+  `<path d="M5.25 7.5V5.25a2.75 2.75 0 0 1 5.5 0V7.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>` +
   `</svg>`;
 
 const LOCK_OPEN_SVG =
   `<svg id="opencode-sandbox-lock-open" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">` +
-  `<rect x="3" y="7.5" width="10" height="6.5" rx="1.5" stroke="${PALETTE.danger.color}" stroke-width="1.5"/>` +
-  `<path d="M5.25 7.5V5.25a2.75 2.75 0 0 1 5.3-1" stroke="${PALETTE.danger.color}" stroke-width="1.5" stroke-linecap="round"/>` +
+  `<rect x="3" y="7.5" width="10" height="6.5" rx="1.5" stroke="currentColor" stroke-width="1.5"/>` +
+  `<path d="M5.25 7.5V5.25a2.75 2.75 0 0 1 5.3-1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>` +
   `</svg>`;
 
 const LOCK_WARNING_SVG =
   `<svg id="opencode-sandbox-lock-warning" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">` +
-  `<rect x="3" y="7.5" width="10" height="6.5" rx="1.5" stroke="${PALETTE.caution.color}" stroke-width="1.5"/>` +
-  `<path d="M5.25 7.5V5.25a2.75 2.75 0 0 1 5.5 0V7.5" stroke="${PALETTE.caution.color}" stroke-width="1.5" stroke-linecap="round"/>` +
+  `<rect x="3" y="7.5" width="10" height="6.5" rx="1.5" stroke="currentColor" stroke-width="1.5"/>` +
+  `<path d="M5.25 7.5V5.25a2.75 2.75 0 0 1 5.5 0V7.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>` +
   `</svg>`;
 
 const TITLEBAR_PILL_CSS = `
