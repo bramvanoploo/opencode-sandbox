@@ -136,6 +136,7 @@ function createGuiHarness(
     failCreate?: boolean;
     projectOverrideKeys?: string[];
     additionalDirectories?: string[];
+    serverProjects?: Array<{ canonical: string; name?: string; sandboxes?: string[] }>;
     projectRules?: {
       allowedDomains?: string[];
       deniedDomains?: string[];
@@ -181,6 +182,15 @@ function createGuiHarness(
     statusHold = { promise, release };
   }
 
+  const serverRef = opts.serverProjects
+    ? {
+        data: {
+          project: {
+            list: () => opts.serverProjects ?? [],
+          },
+        },
+      }
+    : undefined;
   const session = opts.directory ? { directory: opts.directory } : undefined;
   const ctx = {
     id: "opencode-sandbox",
@@ -193,7 +203,10 @@ function createGuiHarness(
     sessions: {
       current: () => session,
       list: () =>
-        (opts.additionalDirectories ?? []).map((directory) => ({ location: { directory } })),
+        (opts.additionalDirectories ?? []).map((directory) => ({
+          location: { directory },
+          server: serverRef,
+        })),
     },
     layout: {
       settings: (tab: string) => {
@@ -1217,4 +1230,31 @@ test("gui plugin falls back to empty project rules when the status payload omits
   const saves = h.rpcCalls.filter((c) => c.method === "updateSettings" && c.patch?.allowedDomains);
   assert.equal(saves.length, 1);
   assert.deepEqual(saves[0].patch.allowedDomains, ["example.com"]);
+});
+
+test("gui plugin only shows scope tabs for open prompt tabs and ignores unlisted server projects", async () => {
+  const h = createGuiHarness({
+    directory: "/proj-a",
+    additionalDirectories: ["/proj-b-worktree"],
+    serverProjects: [
+      { canonical: "/proj-b", name: "Project Beta", sandboxes: ["/proj-b-worktree"] },
+      { canonical: "/unopened-repo", name: "Unopened Repo", sandboxes: [] },
+      { canonical: "/random-git-dir", sandboxes: [] },
+    ],
+  });
+  await h.start();
+
+  const settingsPage = h.getSettingsPage();
+  settingsPage.render();
+
+  const tabLabels = h.renderedComponents
+    .filter(
+      (c) =>
+        typeof c.props?.active === "boolean" &&
+        typeof c.props?.label === "string" &&
+        c.props?.onClick,
+    )
+    .map((c) => c.props.label);
+
+  assert.deepEqual(tabLabels, ["Global", "proj-a (Current)", "Project Beta"]);
 });

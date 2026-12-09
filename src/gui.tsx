@@ -1191,6 +1191,10 @@ interface KnownProjectEntry {
   isCurrent: boolean;
 }
 
+function normalizeProjectDir(dir: string): string {
+  return dir.replace(/\/+$/, "") || "/";
+}
+
 function collectKnownProjects(ctx: GuiPluginContext): KnownProjectEntry[] {
   const seen = new Set<string>();
   const out: KnownProjectEntry[] = [];
@@ -1200,7 +1204,7 @@ function collectKnownProjects(ctx: GuiPluginContext): KnownProjectEntry[] {
 
   const addProject = (dir: unknown, name?: string, isCurrent = false): void => {
     if (typeof dir !== "string" || !dir.trim()) return;
-    const normalized = dir.replace(/\/+$/, "") || "/";
+    const normalized = normalizeProjectDir(dir);
     if (seen.has(normalized)) return;
     seen.add(normalized);
     out.push({
@@ -1219,13 +1223,25 @@ function collectKnownProjects(ctx: GuiPluginContext): KnownProjectEntry[] {
   }
 
   for (const session of ctx.sessions?.list?.() ?? []) {
-    addProject(session.location?.directory, undefined, false);
-  }
-
-  for (const id of ctx.servers?.list?.() ?? []) {
-    for (const proj of ctx.servers?.get(id)?.data?.project?.list?.() ?? []) {
-      addProject(proj.canonical, proj.name, false);
-    }
+    const dir = session.location?.directory;
+    if (typeof dir !== "string" || !dir.trim()) continue;
+    const normalized = normalizeProjectDir(dir);
+    const serverProjects = (session.server?.data?.project?.list?.() ?? []) as Array<{
+      canonical?: unknown;
+      name?: string;
+      sandboxes?: unknown[];
+    }>;
+    const matched = serverProjects.find(
+      (proj) =>
+        (typeof proj.canonical === "string" &&
+          proj.canonical.trim() &&
+          normalizeProjectDir(proj.canonical) === normalized) ||
+        (Array.isArray(proj.sandboxes) &&
+          proj.sandboxes.some(
+            (sb) => typeof sb === "string" && sb.trim() && normalizeProjectDir(sb) === normalized,
+          )),
+    );
+    addProject(matched?.canonical || normalized, matched?.name, false);
   }
 
   return out;
